@@ -1,0 +1,49 @@
+package com.example.data.model
+
+import java.time.LocalDate
+
+enum class RecoveryState {
+    GREEN,    // 67-99%
+    YELLOW,   // 34-66%
+    RED       // 1-33%
+}
+
+data class DailySummary(
+    val date: LocalDate,
+    val recoveryScore: Int, // 1 - 99%
+    val recoveryState: RecoveryState,
+    val strainScore: Double, // 0.0 - 21.0
+    val targetStrainMin: Double, // e.g., 10.0
+    val targetStrainMax: Double, // e.g., 14.5
+    val sleepScore: Int, // 0 - 100%
+    
+    // Core Vitals
+    val hrvRmssd: Double, // ms (nightly average)
+    val hrvBaselineMean: Double,
+    val hrvBaselineStdDev: Double,
+    val restingHeartRate: Int, // bpm
+    val rhrBaselineMean: Double,
+    val respiratoryRate: Double, // brpm
+    val spo2: Double, // %
+    val skinTempDeltaCelsius: Double, // +/- °C
+    
+    // Activity & Strain
+    val steps: Int,
+    val activeCalories: Int,
+    val totalCalories: Int,
+    val activeMinutes: Int,
+    
+    // Sleep breakdown
+    val totalSleepMinutes: Int,
+    val sleepNeedMinutes: Int,
+    val sleepEfficiencyPercent: Int,
+    val deepSleepMinutes: Int,
+    val remSleepMinutes: Int,
+    val lightSleepMinutes: Int,
+    val awakeMinutes: Int,
+    val sleepDebtMinutes: Int,
+    
+    // Calibration flag
+    val isCalibrated: Boolean = true,
+    val calibrationDaysCount: Int = 14
+)
