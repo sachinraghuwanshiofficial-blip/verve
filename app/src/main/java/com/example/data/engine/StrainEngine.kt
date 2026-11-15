@@ -39,8 +39,8 @@ object StrainEngine {
             val durationMinutes = durationSec / 60.0
             val fractionHrr = ((hr - restingHeartRate) / hrReserve).coerceIn(0.0, 1.0)
 
-            // Banister TRIMP exponential accumulation
-            if (fractionHrr > 0.1) {
+            // Banister TRIMP exponential accumulation for genuine cardiovascular effort (>= 25% HRR)
+            if (fractionHrr >= 0.25) {
                 val trimpContribution = durationMinutes * fractionHrr * 0.64 * exp(k * fractionHrr)
                 sampleTrimp += trimpContribution
             }
@@ -71,7 +71,7 @@ object StrainEngine {
         }
 
         val totalTrimp = if (heartRateSamples.isNotEmpty()) {
-            sampleTrimp + (activityTrimp * 0.4) // Blend workout HR with incidental daily steps
+            maxOf(sampleTrimp + (activityTrimp * 0.20), activityTrimp)
         } else {
             activityTrimp
         }

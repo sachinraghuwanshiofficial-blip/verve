@@ -30,6 +30,9 @@ interface DailySummaryDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertAll(entities: List<DailySummaryEntity>)
 
+    @Query("DELETE FROM daily_summaries WHERE isLiveHealthConnect = 0")
+    suspend fun deleteSampleSummaries()
+
     @Query("DELETE FROM daily_summaries")
     suspend fun deleteAll()
 }

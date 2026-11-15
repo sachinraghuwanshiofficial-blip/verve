@@ -56,12 +56,12 @@ fun SleepHypnogramBar(
                 .background(DarkBorder)
         ) {
             for (stage in stages) {
-                val weight = stage.minutes / total
-                if (weight > 0f) {
+                val rawWeight = stage.minutes / total
+                if (rawWeight > 0.001f && !rawWeight.isNaN() && !rawWeight.isInfinite()) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .weight(weight)
+                            .weight(rawWeight.coerceIn(0.001f, 100f))
                             .background(stage.color)
                     )
                 }

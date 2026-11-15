@@ -113,4 +113,78 @@ class ExampleUnitTest {
         assertTrue("HRV baseline StdDev in ms must be >= 4.0", singleSample.hrvBaselineStdDev >= 4.0)
         assertTrue("RHR baseline mean must be non-NaN", !singleSample.rhrBaselineMean.isNaN())
     }
+
+    @Test
+    fun `active workout state computes distanceKm pace and MET calories accurately`() {
+        val state = com.example.service.ActiveWorkoutState(
+            isActive = true,
+            activityKind = com.example.service.ActivityKind.RUNNING,
+            elapsedSeconds = 1800L, // 30 minutes
+            distanceMeters = 5000.0, // 5.00 km
+            currentSpeedMps = 0.0,
+            isGpsEnabled = true,
+            userWeightKg = 70.0
+        )
+        assertEquals(5.0, state.distanceKm, 0.001)
+        assertEquals(6.0, state.paceMinPerKm ?: 0.0, 0.01)
+        // At 10.0 km/h (avgSpeedMps = 2.78 m/s), speed-adjusted running MET = 10.0 * 70 kg * 0.5h = 350 kcal
+        assertEquals(350, state.estimatedActiveCalories)
+        // Without GPS, uses default RUNNING MET 9.8 * 70 * 0.5 = 343 kcal
+        assertEquals(343, state.copy(isGpsEnabled = false).estimatedActiveCalories)
+    }
+
+    @Test
+    fun `workout tracker controller start toggle pause and reset cleanly`() {
+        val controller = com.example.service.WorkoutTrackerController
+        controller.stopAndReset()
+
+        controller.startWorkout(
+            kind = com.example.service.ActivityKind.CYCLING,
+            useGps = true,
+            weightKg = 75.0
+        )
+        assertTrue(controller.state.value.isActive)
+        assertEquals(com.example.service.ActivityKind.CYCLING, controller.state.value.activityKind)
+
+        controller.togglePause()
+        assertTrue(controller.state.value.isPaused)
+
+        controller.togglePause()
+        assertTrue(!controller.state.value.isPaused)
+
+        val stopped = controller.stopAndReset()
+        assertTrue(stopped.isActive)
+        assertTrue(!controller.state.value.isActive)
+    }
+
+    @Test
+    fun `resting desk heart rate does not inflate cardio load`() {
+        val deskSamples = listOf(Pair(74, 10 * 3600)) // 10h at 74 bpm
+        val result = StrainEngine.calculateStrain(
+            heartRateSamples = deskSamples,
+            restingHeartRate = 58,
+            maxHeartRate = 188,
+            sex = BiologicalSex.MALE,
+            activeCalories = 144.0,
+            steps = 1500
+        )
+        // With 144 active kcal only (144 / 6.8 = 21.18 TRIMP), desk HR at 74 bpm (<25% HRR) must NOT inflate TRIMP to 80+
+        assertTrue("Desk HR must not inflate TRIMP: got ${result.totalTrimp}", result.totalTrimp in 18.0..26.0)
+        assertTrue("Strain should match ~144 active kcal: got ${result.strainScore}", result.strainScore in 3.5..5.5)
+    }
+
+    @Test
+    fun `short run live speed updates pace immediately even before 30 meters`() {
+        val state = com.example.service.ActiveWorkoutState(
+            isActive = true,
+            activityKind = com.example.service.ActivityKind.RUNNING,
+            elapsedSeconds = 6L,
+            distanceMeters = 12.0, // 12m short run
+            currentSpeedMps = 2.5, // 9.0 km/h -> 6:40 min/km
+            isGpsEnabled = true,
+            userWeightKg = 70.0
+        )
+        assertEquals(6.667, state.paceMinPerKm ?: 0.0, 0.05)
+        assertEquals(8.333, state.avgPaceMinPerKm ?: 0.0, 0.05)
+    }
 }

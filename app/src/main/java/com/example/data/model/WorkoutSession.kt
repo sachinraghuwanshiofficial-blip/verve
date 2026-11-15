@@ -21,6 +21,8 @@ data class WorkoutSession(
     val avgHeartRate: Int,
     val maxHeartRate: Int,
     val caloriesBurned: Int,
+    val distanceKm: Double = 0.0,
+    val avgPaceMinPerKm: Double? = null,
     val strainScore: Double, // 0.0 - 21.0
     val trimp: Double,
     val zoneDistribution: HeartRateZoneDistribution

@@ -5,7 +5,14 @@
     <!-- Network for AI Coach -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Health Connect Permissions -->
+    <!-- Workout GPS Tracking & Persistent Notification -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Health Connect Permissions (Android 14+ platform permissions) -->
     <uses-permission android:name="android.permission.health.READ_HEART_RATE" />
     <uses-permission android:name="android.permission.health.READ_HEART_RATE_VARIABILITY" />
     <uses-permission android:name="android.permission.health.READ_RESTING_HEART_RATE" />
@@ -13,12 +20,35 @@
     <uses-permission android:name="android.permission.health.READ_RESPIRATORY_RATE" />
     <uses-permission android:name="android.permission.health.READ_STEPS" />
     <uses-permission android:name="android.permission.health.READ_EXERCISE" />
+    <uses-permission android:name="android.permission.health.READ_DISTANCE" />
     <uses-permission android:name="android.permission.health.READ_OXYGEN_SATURATION" />
     <uses-permission android:name="android.permission.health.READ_TOTAL_CALORIES_BURNED" />
     <uses-permission android:name="android.permission.health.READ_ACTIVE_CALORIES_BURNED" />
+    <uses-permission android:name="android.permission.health.WRITE_EXERCISE" />
+    <uses-permission android:name="android.permission.health.WRITE_DISTANCE" />
+    <uses-permission android:name="android.permission.health.WRITE_ACTIVE_CALORIES_BURNED" />
+
+    <!-- Health Connect Permissions (Android 13 and below / standalone APK permissions) -->
+    <uses-permission android:name="androidx.health.permission.READ_HEART_RATE" />
+    <uses-permission android:name="androidx.health.permission.READ_HEART_RATE_VARIABILITY" />
+    <uses-permission android:name="androidx.health.permission.READ_RESTING_HEART_RATE" />
+    <uses-permission android:name="androidx.health.permission.READ_SLEEP" />
+    <uses-permission android:name="androidx.health.permission.READ_RESPIRATORY_RATE" />
+    <uses-permission android:name="androidx.health.permission.READ_STEPS" />
+    <uses-permission android:name="androidx.health.permission.READ_EXERCISE" />
+    <uses-permission android:name="androidx.health.permission.READ_DISTANCE" />
+    <uses-permission android:name="androidx.health.permission.READ_OXYGEN_SATURATION" />
+    <uses-permission android:name="androidx.health.permission.READ_TOTAL_CALORIES_BURNED" />
+    <uses-permission android:name="androidx.health.permission.READ_ACTIVE_CALORIES_BURNED" />
+    <uses-permission android:name="androidx.health.permission.WRITE_EXERCISE" />
+    <uses-permission android:name="androidx.health.permission.WRITE_DISTANCE" />
+    <uses-permission android:name="androidx.health.permission.WRITE_ACTIVE_CALORIES_BURNED" />
 
     <queries>
         <package android:name="com.google.android.apps.healthdata" />
+        <intent>
+            <action android:name="androidx.health.ACTION_HEALTH_CONNECT_SETTINGS" />
+        </intent>
     </queries>
 
     <application
@@ -30,6 +60,11 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.MyApplication">
+
+        <service
+            android:name=".service.ActivityTrackingService"
+            android:exported="false"
+            android:foregroundServiceType="location" />
 
         <activity
             android:name=".MainActivity"
@@ -44,6 +79,10 @@
             <!-- Health Connect Permissions Rationale Handling -->
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW_PERMISSION_USAGE" />
+                <category android:name="android.intent.category.HEALTH_PERMISSIONS" />
             </intent-filter>
         </activity>
 

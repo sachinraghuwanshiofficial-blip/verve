@@ -15,6 +15,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -23,10 +24,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.VerveViewModel
 import com.example.ui.navigation.Screen
+import com.example.ui.screens.ActivityTrackerScreen
 import com.example.ui.screens.AiCoachScreen
+import com.example.ui.screens.HealthDataInspectorScreen
 import com.example.ui.screens.OnboardingScreen
 import com.example.ui.screens.RecoveryDetailScreen
 import com.example.ui.screens.SettingsScreen
@@ -57,6 +63,26 @@ class MainActivity : ComponentActivity() {
 fun VerveApp(viewModel: VerveViewModel = viewModel()) {
     var currentScreen by remember { mutableStateOf<Screen>(Screen.Today) }
     var coachInitialPrompt by remember { mutableStateOf<String?>(null) }
+
+    // Refresh Health Connect permissions and sync whenever returning from system settings
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        var skipInitialResume = true
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (skipInitialResume) {
+                    skipInitialResume = false
+                } else {
+                    viewModel.checkPermissions()
+                    viewModel.refreshData()
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     // Back handling for sub-screens
     if (currentScreen != Screen.Today) {
@@ -147,6 +173,7 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
                     coachInitialPrompt = prompt
                     currentScreen = Screen.Coach
                 },
+                onStartActivity = { currentScreen = Screen.TrackActivity },
                 modifier = contentModifier
             )
 
@@ -176,12 +203,26 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
                 viewModel = viewModel,
                 onNavigateBack = { currentScreen = Screen.Today },
                 onOpenOnboarding = { currentScreen = Screen.Onboarding },
+                onOpenHealthInspector = { currentScreen = Screen.HealthInspector },
                 modifier = contentModifier
             )
 
             Screen.Onboarding -> OnboardingScreen(
                 viewModel = viewModel,
                 onCompleteOnboarding = { currentScreen = Screen.Today },
+                modifier = contentModifier
+            )
+
+            Screen.TrackActivity -> ActivityTrackerScreen(
+                viewModel = viewModel,
+                onNavigateBack = { currentScreen = Screen.Today },
+                onWorkoutSaved = { currentScreen = Screen.Strain },
+                modifier = contentModifier
+            )
+
+            Screen.HealthInspector -> HealthDataInspectorScreen(
+                viewModel = viewModel,
+                onNavigateBack = { currentScreen = Screen.Settings },
                 modifier = contentModifier
             )
         }

@@ -12,7 +12,7 @@ import androidx.room.TypeConverters
         WorkoutEntity::class,
         ChatMessageEntity::class
     ],
-    version = 1,
+    version = 4,
     exportSchema = false
 )
 @TypeConverters(Converters::class)

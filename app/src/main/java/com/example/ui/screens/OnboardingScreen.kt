@@ -22,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Favorite
-import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +32,8 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -47,7 +48,6 @@ import androidx.compose.ui.unit.sp
 import androidx.health.connect.client.PermissionController
 import com.example.R
 import com.example.ui.VerveViewModel
-import com.example.ui.components.ConcentricRingsIndicator
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.DarkSurfaceCard
@@ -61,12 +61,25 @@ fun OnboardingScreen(
     onCompleteOnboarding: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isHealthConnectAvailable by viewModel.isHealthConnectAvailable.collectAsState()
+
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = PermissionController.createRequestPermissionResultContract()
     ) { granted ->
-        val allGranted = granted.containsAll(viewModel.repository.healthConnectManager.permissions)
-        viewModel.onPermissionsResult(allGranted)
+        viewModel.onPermissionsResult(granted.isNotEmpty())
         onCompleteOnboarding()
+    }
+
+    val handleConnect = {
+        try {
+            if (isHealthConnectAvailable) {
+                permissionLauncher.launch(viewModel.repository.healthConnectManager.permissions)
+            } else {
+                onCompleteOnboarding()
+            }
+        } catch (e: Exception) {
+            onCompleteOnboarding()
+        }
     }
 
     Column(
@@ -121,7 +134,6 @@ fun OnboardingScreen(
 
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Value Prop Cards (similar to Bevel's onboarding)
             FeatureRow(
                 icon = Icons.Default.Favorite,
                 iconColor = RecoveryGreen,
@@ -154,11 +166,8 @@ fun OnboardingScreen(
         ) {
             Spacer(modifier = Modifier.height(24.dp))
 
-            // Primary 1-Tap Connect Button
             Button(
-                onClick = {
-                    permissionLauncher.launch(viewModel.repository.healthConnectManager.permissions)
-                },
+                onClick = { handleConnect() },
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(54.dp)
@@ -185,7 +194,6 @@ fun OnboardingScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Secondary option: Explore with Demo Data
             TextButton(
                 onClick = onCompleteOnboarding,
                 modifier = Modifier.testTag("onboarding_explore_demo_button")
@@ -199,7 +207,6 @@ fun OnboardingScreen(
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Medical Disclaimer Footnote
             Text(
                 text = "Verve is for fitness and wellness tracking only, not a medical device. Data is stored privately on your device.",
                 style = MaterialTheme.typography.bodySmall.copy(

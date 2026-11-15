@@ -83,19 +83,16 @@ fun ConcentricRingsIndicator(
             val outerTopLeft = Offset(centerOffset.x - outerRadius, centerOffset.y - outerRadius)
             val outerSize = Size(outerRadius * 2f, outerRadius * 2f)
 
-            // Track
-            drawArc(
+            // Outer Track
+            drawCircle(
                 color = RecoveryContainer.copy(alpha = 0.5f),
-                startAngle = -90f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = outerTopLeft,
-                size = outerSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                radius = outerRadius,
+                center = centerOffset,
+                style = Stroke(width = strokePx)
             )
             // Progress
-            val recoverySweep = (animatedRecovery / 100f) * 360f
-            if (recoverySweep > 0f) {
+            val recoverySweep = ((animatedRecovery / 100f) * 360f).coerceIn(0f, 359.9f)
+            if (recoverySweep > 0.5f) {
                 drawArc(
                     color = recoveryColor,
                     startAngle = -90f,
@@ -108,23 +105,20 @@ fun ConcentricRingsIndicator(
             }
 
             // Middle Ring: Strain (Radius 2)
-            val middleRadius = outerRadius - strokePx - gapPx
+            val middleRadius = (outerRadius - strokePx - gapPx).coerceAtLeast(1f)
             val middleTopLeft = Offset(centerOffset.x - middleRadius, centerOffset.y - middleRadius)
             val middleSize = Size(middleRadius * 2f, middleRadius * 2f)
 
-            // Track
-            drawArc(
+            // Middle Track
+            drawCircle(
                 color = StrainContainer.copy(alpha = 0.5f),
-                startAngle = -90f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = middleTopLeft,
-                size = middleSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                radius = middleRadius,
+                center = centerOffset,
+                style = Stroke(width = strokePx)
             )
             // Progress (0 to 21 maps to 0 to 360 degrees)
-            val strainSweep = (animatedStrain / 21f) * 360f
-            if (strainSweep > 0f) {
+            val strainSweep = ((animatedStrain / 21f) * 360f).coerceIn(0f, 359.9f)
+            if (strainSweep > 0.5f) {
                 drawArc(
                     color = StrainOrange,
                     startAngle = -90f,
@@ -137,23 +131,20 @@ fun ConcentricRingsIndicator(
             }
 
             // Inner Ring: Sleep (Radius 3)
-            val innerRadius = middleRadius - strokePx - gapPx
+            val innerRadius = (middleRadius - strokePx - gapPx).coerceAtLeast(1f)
             val innerTopLeft = Offset(centerOffset.x - innerRadius, centerOffset.y - innerRadius)
             val innerSize = Size(innerRadius * 2f, innerRadius * 2f)
 
-            // Track
-            drawArc(
+            // Inner Track
+            drawCircle(
                 color = SleepContainer.copy(alpha = 0.5f),
-                startAngle = -90f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = innerTopLeft,
-                size = innerSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                radius = innerRadius,
+                center = centerOffset,
+                style = Stroke(width = strokePx)
             )
             // Progress
-            val sleepSweep = (animatedSleep / 100f) * 360f
-            if (sleepSweep > 0f) {
+            val sleepSweep = ((animatedSleep / 100f) * 360f).coerceIn(0f, 359.9f)
+            if (sleepSweep > 0.5f) {
                 drawArc(
                     color = SleepCyan,
                     startAngle = -90f,
@@ -223,24 +214,22 @@ fun SingleRingGauge(
     ) {
         Canvas(modifier = Modifier.size(size)) {
             val strokePx = strokeWidth.toPx()
-            val arcSize = size.toPx() - strokePx
-            val topLeft = Offset(strokePx / 2f, strokePx / 2f)
-            val canvasArcSize = Size(arcSize, arcSize)
+            val arcRadius = ((size.toPx() - strokePx) / 2f).coerceAtLeast(1f)
+            val centerOffset = Offset(size.toPx() / 2f, size.toPx() / 2f)
+            val topLeft = Offset(centerOffset.x - arcRadius, centerOffset.y - arcRadius)
+            val canvasArcSize = Size(arcRadius * 2f, arcRadius * 2f)
 
             // Background Track
-            drawArc(
+            drawCircle(
                 color = trackColor,
-                startAngle = -90f,
-                sweepAngle = 360f,
-                useCenter = false,
-                topLeft = topLeft,
-                size = canvasArcSize,
-                style = Stroke(width = strokePx, cap = StrokeCap.Round)
+                radius = arcRadius,
+                center = centerOffset,
+                style = Stroke(width = strokePx)
             )
 
             // Foreground Progress Arc
-            val sweep = animatedProgress * 360f
-            if (sweep > 0f) {
+            val sweep = (animatedProgress * 360f).coerceIn(0f, 359.9f)
+            if (sweep > 0.5f) {
                 drawArc(
                     color = color,
                     startAngle = -90f,

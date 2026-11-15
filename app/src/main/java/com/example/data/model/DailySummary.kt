@@ -29,10 +29,22 @@ data class DailySummary(
     
     // Activity & Strain
     val steps: Int,
+    val distanceKm: Double = 0.0,
     val activeCalories: Int,
     val totalCalories: Int,
     val activeMinutes: Int,
-    
+    val cardioLoad: Double = 0.0,
+    val acuteCardioLoad: Double = 0.0,
+    val chronicCardioLoad: Double = 0.0,
+    val targetCardioLoadMin: Double = 25.0,
+    val targetCardioLoadMax: Double = 85.0,
+    val zoneRestMinutes: Int = 0,
+    val zone1Minutes: Int = 0,
+    val zone2Minutes: Int = 0,
+    val zone3Minutes: Int = 0,
+    val zone4Minutes: Int = 0,
+    val zone5Minutes: Int = 0,
+
     // Sleep breakdown
     val totalSleepMinutes: Int,
     val sleepNeedMinutes: Int,
@@ -42,8 +54,10 @@ data class DailySummary(
     val lightSleepMinutes: Int,
     val awakeMinutes: Int,
     val sleepDebtMinutes: Int,
-    
+
     // Calibration flag
     val isCalibrated: Boolean = true,
-    val calibrationDaysCount: Int = 14
+    val calibrationDaysCount: Int = 14,
+    val isLiveHealthConnect: Boolean = false,
+    val dataSourceNote: String = ""
 )

@@ -263,6 +263,17 @@ fun RecoveryDetailScreen(
                     }
                 }
             }
+        } else {
+            item {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(color = RecoveryGreen)
+                }
+            }
         }
     }
 }

@@ -56,12 +56,12 @@ fun ZoneBarChart(
                 .background(DarkBorder)
         ) {
             for (item in zoneList.reversed()) {
-                val weight = item.minutes.toFloat() / totalMinutes
-                if (weight > 0f) {
+                val rawWeight = item.minutes.toFloat() / totalMinutes
+                if (rawWeight > 0.001f && !rawWeight.isNaN() && !rawWeight.isInfinite()) {
                     Box(
                         modifier = Modifier
                             .fillMaxHeight()
-                            .weight(weight)
+                            .weight(rawWeight.coerceIn(0.001f, 100f))
                             .background(item.color)
                     )
                 }

@@ -60,12 +60,16 @@ object RecoveryEngine {
         }
 
         // Respiratory Rate stability check (acute spike indicates immune/illness response)
-        val rrDiff = todayRespiratoryRate - baselineRespiratoryRate
-        val zRr = when {
-            rrDiff > 1.8 -> -2.0 // Severe elevation
-            rrDiff > 1.0 -> -1.0
-            rrDiff < -1.0 -> 0.0
-            else -> 0.5 // Stable
+        val zRr = if (todayRespiratoryRate <= 0.0) {
+            0.0
+        } else {
+            val rrDiff = todayRespiratoryRate - baselineRespiratoryRate
+            when {
+                rrDiff > 1.8 -> -2.0 // Severe elevation
+                rrDiff > 1.0 -> -1.0
+                rrDiff < -1.0 -> 0.0
+                else -> 0.5 // Stable
+            }
         }
 
         // Composite Weighted Index

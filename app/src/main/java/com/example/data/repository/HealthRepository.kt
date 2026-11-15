@@ -7,18 +7,16 @@ import com.example.data.engine.RecoveryEngine
 import com.example.data.engine.SleepEngine
 import com.example.data.engine.StrainEngine
 import com.example.data.healthconnect.HealthConnectManager
+import com.example.data.healthconnect.HealthConnectRawReport
+import com.example.data.healthconnect.HealthSyncSummary
 import com.example.data.local.ChatMessageEntity
 import com.example.data.local.DailySummaryEntity
 import com.example.data.local.VerveDatabase
 import com.example.data.local.WorkoutEntity
 import com.example.data.model.AiChatMessage
-import com.example.data.model.BiologicalSex
 import com.example.data.model.DailySummary
 import com.example.data.model.HeartRateZoneDistribution
 import com.example.data.model.MessageSender
-import com.example.data.model.RecoveryState
-import com.example.data.model.SleepStageInterval
-import com.example.data.model.SleepStageType
 import com.example.data.model.UserProfile
 import com.example.data.model.WorkoutSession
 import kotlinx.coroutines.Dispatchers
@@ -42,8 +40,12 @@ class HealthRepository(
     private val workoutDao = database.workoutDao()
     private val chatMessageDao = database.chatMessageDao()
 
-    // In-memory user profile
     var userProfile: UserProfile = UserProfile()
+
+    fun getDefaultTodaySummary(): DailySummary {
+        val today = LocalDate.now()
+        return generateStarterDay(today, 0, userProfile)
+    }
 
     fun getTodaySummary(): Flow<DailySummary?> {
         val today = LocalDate.now()
@@ -64,18 +66,33 @@ class HealthRepository(
     }
 
     suspend fun sendChatMessage(userText: String): AiChatMessage = withContext(Dispatchers.IO) {
-        // Save user message
         val userMsg = AiChatMessage(sender = MessageSender.USER, text = userText)
-        chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(userMsg))
+        try {
+            chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(userMsg))
+        } catch (e: Exception) {
+            // Log error
+        }
 
-        // Get latest summary & history for AI context
         val today = LocalDate.now()
-        val currentSummary = dailySummaryDao.getSummaryForDateSync(today)?.toDomain()
-            ?: generateStarterDay(today, 0, userProfile)
-        val recentSummaries = dailySummaryDao.getRecentSummariesSync(14).map { it.toDomain() }
+        val currentSummary = try {
+            dailySummaryDao.getSummaryForDateSync(today)?.toDomain()
+                ?: generateStarterDay(today, 0, userProfile)
+        } catch (e: Exception) {
+            generateStarterDay(today, 0, userProfile)
+        }
 
-        // Query AI Coach
-        val coachText = geminiCoachService.askCoach(userText, currentSummary, userProfile, recentSummaries)
+        val recentSummaries = try {
+            dailySummaryDao.getRecentSummariesSync(14).map { it.toDomain() }
+        } catch (e: Exception) {
+            emptyList()
+        }
+
+        val coachText = try {
+            geminiCoachService.askCoach(userText, currentSummary, userProfile, recentSummaries)
+        } catch (e: Exception) {
+            "I'm currently unable to connect to the cloud AI service. Your today's recovery score is ${currentSummary.recoveryScore}% (${currentSummary.recoveryState}). Focus on maintaining steady hydration and active recovery."
+        }
+
         val coachMsg = AiChatMessage(
             sender = MessageSender.COACH,
             text = coachText,
@@ -85,106 +102,170 @@ class HealthRepository(
                 "Analyze my 7-day HRV trend"
             )
         )
-        chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(coachMsg))
+        try {
+            chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(coachMsg))
+        } catch (e: Exception) {
+            // Continue
+        }
         coachMsg
     }
 
-    suspend fun syncData() = withContext(Dispatchers.IO) {
+    suspend fun syncData(): HealthSyncSummary = withContext(Dispatchers.IO) {
         val hasAny = healthConnectManager.hasAnyPermission()
         val today = LocalDate.now()
 
         if (hasAny) {
-            // 1. Sync historical 14-day data from Health Connect to calibrate real physiological baselines
-            syncHistoryFromHealthConnect(days = 14)
-            // 2. Sync today's live data
-            syncFromHealthConnect(today)
+            try {
+                // Remove seeded mock data so sample numbers don't pollute baselines or UI
+                dailySummaryDao.deleteSampleSummaries()
+                workoutDao.deleteSampleWorkouts()
+
+                // Sync past 28 days history from Health Connect for true 7d Acute & 28d Chronic Cardio Load
+                syncHistoryFromHealthConnect(days = 28)
+                // Sync today's live data
+                val summaryResult = syncFromHealthConnect(today)
+                return@withContext summaryResult
+            } catch (e: Exception) {
+                return@withContext HealthSyncSummary(
+                    isSuccess = false,
+                    isLiveHealthConnect = false,
+                    message = "Sync encounter: ${e.localizedMessage ?: "Unknown Health Connect read error"}"
+                )
+            }
         } else {
-            // Seed initial baseline data if database is empty so UI is operational before permission grant
-            val count = dailySummaryDao.getRecentSummariesSync(1).size
-            if (count == 0) {
+            // Seed sample data if DB is empty so user can explore features before granting permissions
+            val existing = dailySummaryDao.getRecentSummariesSync(1)
+            if (existing.isEmpty()) {
                 seedInitialHistoricalData()
             }
+            val todaySummary = dailySummaryDao.getSummaryForDateSync(today)
+            return@withContext HealthSyncSummary(
+                isSuccess = true,
+                steps = todaySummary?.steps?.toLong() ?: 0L,
+                totalSleepMinutes = todaySummary?.totalSleepMinutes ?: 0,
+                restingHeartRate = todaySummary?.restingHeartRate,
+                hrvRmssd = todaySummary?.hrvRmssd,
+                isLiveHealthConnect = todaySummary?.isLiveHealthConnect ?: false,
+                message = "Sample data active. Grant Health Connect permissions to stream real biometrics."
+            )
         }
     }
 
-    private suspend fun syncFromHealthConnect(today: LocalDate) {
+    private suspend fun syncFromHealthConnect(today: LocalDate): HealthSyncSummary {
         val zoneId = java.time.ZoneId.systemDefault()
         val startOfDay = today.atStartOfDay(zoneId).toInstant()
-        val endOfDay = Instant.now()
-        // Widen sleep window to 36 hours so early-evening sleep starts and prior-night sleeps are captured
+        val now = Instant.now()
+        val endOfDay = if (now.isAfter(startOfDay)) now else startOfDay.plusSeconds(3600)
         val sleepWindowStart = startOfDay.minus(36, ChronoUnit.HOURS)
 
-        // 1. Read vitals with fallback to historical user averages if wearable sensor was not worn
-        val pastSummaries = dailySummaryDao.getRecentSummariesSync(30)
-        val defaultHrv = if (pastSummaries.isNotEmpty()) pastSummaries.map { it.hrvRmssd }.average() else 52.0
-        val defaultRhr = if (pastSummaries.isNotEmpty()) pastSummaries.map { it.restingHeartRate }.average().toInt() else 58
+        val livePastSummaries = dailySummaryDao.getRecentSummariesSync(30).filter { it.isLiveHealthConnect && it.date != today }
+        val defaultHrv = if (livePastSummaries.isNotEmpty()) livePastSummaries.map { it.hrvRmssd }.average() else 52.0
+        val defaultRhr = if (livePastSummaries.isNotEmpty()) livePastSummaries.map { it.restingHeartRate }.average().toInt() else 58
 
+        // 1. Live readings from Health Connect
         val liveHrv = healthConnectManager.readNightlyHrv(sleepWindowStart, endOfDay)
-        val hrv = liveHrv ?: defaultHrv
-
         val liveRhr = healthConnectManager.readRestingHeartRate(sleepWindowStart, endOfDay)
-        val rhr = liveRhr ?: defaultRhr
+        val liveRr = healthConnectManager.readRespiratoryRate(sleepWindowStart, endOfDay)
+        val liveSpo2 = healthConnectManager.readOxygenSaturation(sleepWindowStart, endOfDay)
+        val liveSteps = healthConnectManager.readSteps(startOfDay, endOfDay)
+        val liveDistanceKm = healthConnectManager.readDistanceKm(startOfDay, endOfDay)
+        val liveActiveCals = healthConnectManager.readActiveCalories(startOfDay, endOfDay)
+        val liveTotalCals = healthConnectManager.readTotalCalories(startOfDay, endOfDay)
+        val liveSleepRecords = healthConnectManager.readSleepSessions(sleepWindowStart, endOfDay)
+        val liveWorkouts = healthConnectManager.readWorkouts(startOfDay, endOfDay)
+        val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay)
 
-        val rr = healthConnectManager.readRespiratoryRate(sleepWindowStart, endOfDay) ?: 14.8
-        val spo2 = healthConnectManager.readOxygenSaturation(sleepWindowStart, endOfDay) ?: 98.0
-        val steps = healthConnectManager.readSteps(startOfDay, endOfDay).toInt()
-        val activeCalories = healthConnectManager.readActiveCalories(startOfDay, endOfDay)
-        val totalCalories = healthConnectManager.readTotalCalories(startOfDay, endOfDay).let {
-            if (it > 0.0) it.toInt() else (activeCalories + 1650).toInt()
+        val todaySleepSessions = liveSleepRecords.filter {
+            it.endTime.isAfter(startOfDay.minus(4, ChronoUnit.HOURS))
+        }.ifEmpty {
+            liveSleepRecords.filter { it.endTime.isAfter(startOfDay.minus(24, ChronoUnit.HOURS)) }.take(1)
         }
 
-        // 2. Read sleep records from Health Connect
-        val sleepRecords = healthConnectManager.readSleepSessions(sleepWindowStart, endOfDay)
+        val hasAnyRealData = liveSteps > 0 ||
+            liveDistanceKm > 0.0 ||
+            todaySleepSessions.isNotEmpty() ||
+            liveRhr != null ||
+            liveHrv != null ||
+            liveWorkouts.isNotEmpty() ||
+            hrSamples.isNotEmpty() ||
+            liveActiveCals > 0.0 ||
+            liveTotalCals > 0.0 ||
+            liveRr != null ||
+            liveSpo2 != null
+
+        // If Health Connect has no records today yet, keep existing manual/tracked biometrics if present
+        val existingLive = dailySummaryDao.getSummaryForDateSync(today)?.takeIf { it.isLiveHealthConnect }
+        if (!hasAnyRealData && existingLive != null) {
+            return HealthSyncSummary(
+                isSuccess = true,
+                steps = existingLive.steps.toLong(),
+                distanceKm = existingLive.distanceKm,
+                totalSleepMinutes = existingLive.totalSleepMinutes,
+                restingHeartRate = existingLive.restingHeartRate,
+                hrvRmssd = existingLive.hrvRmssd,
+                activeCalories = existingLive.activeCalories.toDouble(),
+                totalCalories = existingLive.totalCalories.toDouble(),
+                isLiveHealthConnect = true,
+                message = "Health Connect connected. Displaying saved metrics while awaiting new wearable sync."
+            )
+        }
+
+        val hrv = liveHrv ?: defaultHrv
+        val rhr = liveRhr ?: defaultRhr
+        val rr = liveRr ?: 0.0
+        val spo2 = liveSpo2 ?: 0.0
+        val steps = liveSteps.toInt()
+        val distanceKm = if (liveDistanceKm > 0.0) liveDistanceKm else (steps * 0.00075)
+        val activeCalories = liveActiveCals
+        val totalCalories = if (liveTotalCals > 0.0) liveTotalCals.toInt() else activeCalories.toInt()
+
+        // 2. Sleep processing from real Health Connect sessions
         var totalSleepMinutes = 0
         var deepMinutes = 0
         var remMinutes = 0
         var lightMinutes = 0
         var awakeMinutes = 0
 
-        // Select the most recent sleep session that ended in the last 24 hours
-        val recentSleep = sleepRecords.firstOrNull { it.endTime.isAfter(startOfDay.minus(20, ChronoUnit.HOURS)) }
-        if (recentSleep != null) {
-            val sessionMinutes = ChronoUnit.MINUTES.between(recentSleep.startTime, recentSleep.endTime).toInt()
-            totalSleepMinutes = sessionMinutes
-
-            if (recentSleep.stages.isNotEmpty()) {
-                for (stage in recentSleep.stages) {
-                    val stageMinutes = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt()
-                    when (stage.stage) {
-                        SleepSessionRecord.STAGE_TYPE_DEEP -> deepMinutes += stageMinutes
-                        SleepSessionRecord.STAGE_TYPE_REM -> remMinutes += stageMinutes
-                        SleepSessionRecord.STAGE_TYPE_LIGHT -> lightMinutes += stageMinutes
-                        SleepSessionRecord.STAGE_TYPE_AWAKE -> awakeMinutes += stageMinutes
+        if (todaySleepSessions.isNotEmpty()) {
+            for (session in todaySleepSessions) {
+                val sessionMinutes = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(0)
+                if (session.stages.isNotEmpty()) {
+                    var sessionDeep = 0
+                    var sessionRem = 0
+                    var sessionLight = 0
+                    var sessionAwake = 0
+                    for (stage in session.stages) {
+                        val stageMinutes = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt().coerceAtLeast(0)
+                        when (stage.stage) {
+                            SleepSessionRecord.STAGE_TYPE_DEEP -> sessionDeep += stageMinutes
+                            SleepSessionRecord.STAGE_TYPE_REM -> sessionRem += stageMinutes
+                            SleepSessionRecord.STAGE_TYPE_LIGHT,
+                            SleepSessionRecord.STAGE_TYPE_SLEEPING -> sessionLight += stageMinutes
+                            SleepSessionRecord.STAGE_TYPE_AWAKE,
+                            SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> sessionAwake += stageMinutes
+                            else -> sessionLight += stageMinutes
+                        }
                     }
+                    val asleepFromStages = sessionDeep + sessionRem + sessionLight
+                    totalSleepMinutes += if (asleepFromStages > 0) asleepFromStages else (sessionMinutes - sessionAwake).coerceAtLeast(0)
+                    deepMinutes += sessionDeep
+                    remMinutes += sessionRem
+                    lightMinutes += sessionLight
+                    awakeMinutes += sessionAwake
+                } else {
+                    totalSleepMinutes += sessionMinutes
+                    val d = (sessionMinutes * 0.20).toInt()
+                    val r = (sessionMinutes * 0.22).toInt()
+                    val a = (sessionMinutes * 0.08).toInt()
+                    deepMinutes += d
+                    remMinutes += r
+                    awakeMinutes += a
+                    lightMinutes += (sessionMinutes - d - r - a).coerceAtLeast(0)
                 }
-            } else {
-                // Approximate standard healthy stage distribution if device writes aggregate sleep session
-                deepMinutes = (totalSleepMinutes * 0.20).toInt()
-                remMinutes = (totalSleepMinutes * 0.22).toInt()
-                awakeMinutes = (totalSleepMinutes * 0.08).toInt()
-                lightMinutes = (totalSleepMinutes - deepMinutes - remMinutes - awakeMinutes).coerceAtLeast(0)
-            }
-        } else {
-            // Check if existing summary for today has cached sleep
-            val existing = dailySummaryDao.getSummaryForDateSync(today)
-            if (existing != null && existing.totalSleepMinutes > 0) {
-                totalSleepMinutes = existing.totalSleepMinutes
-                deepMinutes = existing.deepSleepMinutes
-                remMinutes = existing.remSleepMinutes
-                lightMinutes = existing.lightSleepMinutes
-                awakeMinutes = existing.awakeMinutes
-            } else {
-                // Normal adult baseline sleep if device has not yet synced today's sleep
-                totalSleepMinutes = 7 * 60 + 15
-                deepMinutes = 80
-                remMinutes = 95
-                lightMinutes = 220
-                awakeMinutes = 40
             }
         }
 
-        // 3. Read heart rate & workouts for strain calculation
-        val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay)
+        // 3. Heart rate & strain
         val strainResult = StrainEngine.calculateStrain(
             heartRateSamples = hrSamples,
             restingHeartRate = rhr,
@@ -194,26 +275,45 @@ class HealthRepository(
             steps = steps
         )
 
-        // 4. Ingest any workouts logged in Health Connect today
-        val exerciseSessions = healthConnectManager.readWorkouts(startOfDay, endOfDay)
+        // 4. Ingest workouts with actual workout window HR, calories, and distance
         val workoutsList = mutableListOf<WorkoutEntity>()
-        for (session in exerciseSessions) {
-            val duration = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt()
-            val sessionTitle = session.title ?: session.notes ?: "Recorded Workout"
-            val workoutStrain = (strainResult.strainScore * 0.7).coerceIn(4.0, 18.0)
+        for (session in liveWorkouts) {
+            val duration = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(1)
+            val sessionTitle = session.title?.takeIf { it.isNotBlank() }
+                ?: session.notes?.takeIf { it.isNotBlank() }
+                ?: mapExerciseTypeLabel(session.exerciseType)
+
+            val workoutHrSamples = healthConnectManager.readHeartRateSamples(session.startTime, session.endTime)
+            val workoutCals = healthConnectManager.readActiveCalories(session.startTime, session.endTime)
+            val workoutDistKm = healthConnectManager.readDistanceKm(session.startTime, session.endTime)
+            val workoutStrainResult = StrainEngine.calculateStrain(
+                heartRateSamples = workoutHrSamples,
+                restingHeartRate = rhr,
+                maxHeartRate = userProfile.estimatedMaxHeartRate,
+                sex = userProfile.biologicalSex,
+                activeCalories = workoutCals,
+                steps = 0
+            )
+            val avgHr = if (workoutHrSamples.isNotEmpty()) workoutHrSamples.map { it.first }.average().toInt() else rhr + 45
+            val maxHr = if (workoutHrSamples.isNotEmpty()) workoutHrSamples.maxOf { it.first } else avgHr + 20
+            val caloriesInt = if (workoutCals > 0.0) workoutCals.toInt() else (duration * 7.0).toInt()
+            val avgPace = if (workoutDistKm > 0.05) duration / workoutDistKm else null
+
             val workout = WorkoutSession(
-                id = "hc_${session.metadata.id ?: session.startTime.toEpochMilli()}",
+                id = "hc_${session.metadata.id.ifBlank { session.startTime.toEpochMilli().toString() }}",
                 title = sessionTitle,
-                exerciseType = "Workout",
+                exerciseType = mapExerciseTypeLabel(session.exerciseType),
                 startTime = session.startTime,
                 endTime = session.endTime,
                 durationMinutes = duration,
-                avgHeartRate = 142,
-                maxHeartRate = 168,
-                caloriesBurned = (duration * 7.5).toInt(),
-                strainScore = ((workoutStrain * 10).toInt() / 10.0),
-                trimp = workoutStrain * 6.5,
-                zoneDistribution = strainResult.zoneDistribution
+                avgHeartRate = avgHr,
+                maxHeartRate = maxHr,
+                caloriesBurned = caloriesInt,
+                distanceKm = workoutDistKm,
+                avgPaceMinPerKm = avgPace,
+                strainScore = workoutStrainResult.strainScore,
+                trimp = workoutStrainResult.totalTrimp,
+                zoneDistribution = workoutStrainResult.zoneDistribution
             )
             workoutsList.add(WorkoutEntity.fromDomain(workout, today))
         }
@@ -232,9 +332,9 @@ class HealthRepository(
             awakeMinutes = awakeMinutes
         )
 
-        // 6. Calculate Recovery against historical baseline
-        val pastHrv = pastSummaries.map { it.hrvRmssd }
-        val pastRhr = pastSummaries.map { it.restingHeartRate }
+        // 6. Calculate Recovery against historical live baseline
+        val pastHrv = livePastSummaries.map { it.hrvRmssd }
+        val pastRhr = livePastSummaries.map { it.restingHeartRate }
 
         val recoveryResult = RecoveryEngine.calculateRecovery(
             todayRmssd = hrv,
@@ -245,6 +345,28 @@ class HealthRepository(
             sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
             todayRespiratoryRate = rr
         )
+
+        val computedActiveCals = if (activeCalories > 0.0) {
+            activeCalories.toInt()
+        } else {
+            0
+        }
+
+        // 7. Compute Cardio Load (Daily TRIMP, 7-day Acute, 28-day Chronic, and Target Window)
+        val todayCardioLoad = kotlin.math.round(strainResult.totalTrimp * 10.0) / 10.0
+        val (acuteLoad, chronicLoad, targetLoadRange) = computeCardioLoadMetrics(
+            todayLoad = todayCardioLoad,
+            pastSummaries = livePastSummaries.map { it.toDomain() },
+            recoveryState = recoveryResult.state
+        )
+
+        val calSourceTag = buildString {
+            append(if (liveTotalCals > 0.0 || liveActiveCals > 0.0) "HC Calories" else "No HC Calories")
+            append(" • ")
+            append(if (liveDistanceKm > 0.0) "HC Distance" else "Step-est Distance")
+            append(" • ")
+            append(if (hrSamples.isNotEmpty()) "${hrSamples.size} HR pts" else "No HR pts")
+        }
 
         val summary = DailySummary(
             date = today,
@@ -261,11 +383,23 @@ class HealthRepository(
             rhrBaselineMean = recoveryResult.rhrBaselineMean,
             respiratoryRate = rr,
             spo2 = spo2,
-            skinTempDeltaCelsius = 0.1,
+            skinTempDeltaCelsius = 0.0,
             steps = steps,
-            activeCalories = if (activeCalories > 0.0) activeCalories.toInt() else (strainResult.totalTrimp * 6.5).toInt().coerceAtLeast(150),
-            totalCalories = totalCalories,
+            distanceKm = kotlin.math.round(distanceKm * 100.0) / 100.0,
+            activeCalories = computedActiveCals,
+            totalCalories = if (hasAnyRealData) totalCalories else 0,
             activeMinutes = (strainResult.zoneDistribution.zone2Minutes + strainResult.zoneDistribution.zone3Minutes + strainResult.zoneDistribution.zone4Minutes + strainResult.zoneDistribution.zone5Minutes),
+            cardioLoad = todayCardioLoad,
+            acuteCardioLoad = acuteLoad,
+            chronicCardioLoad = chronicLoad,
+            targetCardioLoadMin = targetLoadRange.first,
+            targetCardioLoadMax = targetLoadRange.second,
+            zoneRestMinutes = strainResult.zoneDistribution.restMinutes,
+            zone1Minutes = strainResult.zoneDistribution.zone1Minutes,
+            zone2Minutes = strainResult.zoneDistribution.zone2Minutes,
+            zone3Minutes = strainResult.zoneDistribution.zone3Minutes,
+            zone4Minutes = strainResult.zoneDistribution.zone4Minutes,
+            zone5Minutes = strainResult.zoneDistribution.zone5Minutes,
             totalSleepMinutes = totalSleepMinutes,
             sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
             sleepEfficiencyPercent = sleepResult.efficiencyPercent,
@@ -274,58 +408,101 @@ class HealthRepository(
             lightSleepMinutes = lightMinutes,
             awakeMinutes = awakeMinutes,
             sleepDebtMinutes = sleepResult.sleepDebtMinutes,
-            isCalibrated = pastSummaries.size >= 7,
-            calibrationDaysCount = pastSummaries.size.coerceAtMost(30)
+            isCalibrated = livePastSummaries.size >= 7,
+            calibrationDaysCount = livePastSummaries.size.coerceAtMost(30),
+            isLiveHealthConnect = true,
+            dataSourceNote = calSourceTag
         )
 
         dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(summary))
+
+        val distFormatted = String.format(java.util.Locale.US, "%.2f", summary.distanceKm)
+        val message = if (hasAnyRealData) {
+            "Live Health Connect Sync: $steps steps ($distFormatted km), $computedActiveCals/${summary.totalCalories} kcal, $rhr bpm RHR"
+        } else {
+            "Health Connect connected. Waiting for today's wearable data sync."
+        }
+
+        return HealthSyncSummary(
+            isSuccess = true,
+            steps = liveSteps,
+            distanceKm = summary.distanceKm,
+            totalSleepMinutes = totalSleepMinutes,
+            restingHeartRate = liveRhr,
+            hrvRmssd = liveHrv,
+            activeCalories = computedActiveCals.toDouble(),
+            totalCalories = summary.totalCalories.toDouble(),
+            workoutsCount = workoutsList.size,
+            isLiveHealthConnect = hasAnyRealData,
+            message = message
+        )
     }
 
     private suspend fun syncHistoryFromHealthConnect(days: Int) {
         val zoneId = java.time.ZoneId.systemDefault()
         val today = LocalDate.now()
+        val existingLiveDates = dailySummaryDao.getRecentSummariesSync(30)
+            .filter { it.isLiveHealthConnect }
+            .map { it.date }
+            .toSet()
 
         for (i in days downTo 1) {
             val date = today.minusDays(i.toLong())
+            if (i >= 8 && date in existingLiveDates) continue
             val dayStart = date.atStartOfDay(zoneId).toInstant()
             val dayEnd = date.plusDays(1).atStartOfDay(zoneId).toInstant()
-            val sleepStart = dayStart.minus(30, ChronoUnit.HOURS)
+            val sleepStart = dayStart.minus(12, ChronoUnit.HOURS)
 
             try {
                 val steps = healthConnectManager.readSteps(dayStart, dayEnd).toInt()
+                val distKm = healthConnectManager.readDistanceKm(dayStart, dayEnd)
                 val liveHrv = healthConnectManager.readNightlyHrv(sleepStart, dayEnd)
                 val liveRhr = healthConnectManager.readRestingHeartRate(sleepStart, dayEnd)
                 val activeCals = healthConnectManager.readActiveCalories(dayStart, dayEnd)
+                val totalCals = healthConnectManager.readTotalCalories(dayStart, dayEnd)
+                val sleepSessions = healthConnectManager.readSleepSessions(sleepStart, dayEnd)
+                    .filter { it.endTime.isAfter(dayStart.minus(4, ChronoUnit.HOURS)) }
+                val hrSamples = healthConnectManager.readHeartRateSamples(dayStart, dayEnd)
 
-                // If Health Connect has historical records for this day, save them
-                if (steps > 0 || liveHrv != null || liveRhr != null) {
-                    val sleepSessions = healthConnectManager.readSleepSessions(sleepStart, dayEnd)
+                val hasDayData = steps > 0 || distKm > 0.0 || liveHrv != null || liveRhr != null || activeCals > 0.0 || sleepSessions.isNotEmpty() || hrSamples.isNotEmpty()
+                if (hasDayData) {
                     var sleepMins = 0
                     var deep = 0
                     var rem = 0
                     var light = 0
                     var awake = 0
 
-                    val session = sleepSessions.firstOrNull { it.endTime.isAfter(dayStart.minus(18, ChronoUnit.HOURS)) }
-                    if (session != null) {
-                        sleepMins = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt()
-                        deep = (sleepMins * 0.20).toInt()
-                        rem = (sleepMins * 0.22).toInt()
-                        awake = (sleepMins * 0.08).toInt()
-                        light = (sleepMins - deep - rem - awake).coerceAtLeast(0)
-                    } else {
-                        sleepMins = 7 * 60 + 20
-                        deep = 85
-                        rem = 90
-                        light = 225
-                        awake = 40
+                    for (session in sleepSessions) {
+                        val dur = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(0)
+                        if (session.stages.isNotEmpty()) {
+                            for (stage in session.stages) {
+                                val stDur = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt().coerceAtLeast(0)
+                                when (stage.stage) {
+                                    SleepSessionRecord.STAGE_TYPE_DEEP -> deep += stDur
+                                    SleepSessionRecord.STAGE_TYPE_REM -> rem += stDur
+                                    SleepSessionRecord.STAGE_TYPE_AWAKE,
+                                    SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> awake += stDur
+                                    else -> light += stDur
+                                }
+                            }
+                            sleepMins += (deep + rem + light).takeIf { it > 0 } ?: dur
+                        } else {
+                            sleepMins += dur
+                            val d = (dur * 0.20).toInt()
+                            val r = (dur * 0.22).toInt()
+                            val a = (dur * 0.08).toInt()
+                            deep += d
+                            rem += r
+                            awake += a
+                            light += (dur - d - r - a).coerceAtLeast(0)
+                        }
                     }
 
                     val hr = liveHrv ?: 52.0
                     val resting = liveRhr ?: 58
 
                     val strain = StrainEngine.calculateStrain(
-                        heartRateSamples = emptyList(),
+                        heartRateSamples = hrSamples,
                         restingHeartRate = resting,
                         maxHeartRate = userProfile.estimatedMaxHeartRate,
                         sex = userProfile.biologicalSex,
@@ -353,6 +530,9 @@ class HealthRepository(
                         todayRespiratoryRate = 14.5
                     )
 
+                    val resolvedDistKm = if (distKm > 0.0) distKm else (steps * 0.00075)
+                    val dayLoad = kotlin.math.round(strain.totalTrimp * 10.0) / 10.0
+
                     val historicalSummary = DailySummary(
                         date = date,
                         recoveryScore = recovery.score,
@@ -366,13 +546,23 @@ class HealthRepository(
                         hrvBaselineStdDev = 6.5,
                         restingHeartRate = resting,
                         rhrBaselineMean = resting.toDouble(),
-                        respiratoryRate = 14.5,
-                        spo2 = 98.0,
+                        respiratoryRate = 0.0,
+                        spo2 = 0.0,
                         skinTempDeltaCelsius = 0.0,
                         steps = steps,
-                        activeCalories = if (activeCals > 0.0) activeCals.toInt() else (strain.totalTrimp * 6.5).toInt().coerceAtLeast(150),
-                        totalCalories = (activeCals + 1750).toInt(),
-                        activeMinutes = 45,
+                        distanceKm = kotlin.math.round(resolvedDistKm * 100.0) / 100.0,
+                        activeCalories = activeCals.toInt(),
+                        totalCalories = totalCals.toInt(),
+                        activeMinutes = (strain.zoneDistribution.zone2Minutes + strain.zoneDistribution.zone3Minutes + strain.zoneDistribution.zone4Minutes + strain.zoneDistribution.zone5Minutes),
+                        cardioLoad = dayLoad,
+                        acuteCardioLoad = dayLoad,
+                        chronicCardioLoad = dayLoad,
+                        zoneRestMinutes = strain.zoneDistribution.restMinutes,
+                        zone1Minutes = strain.zoneDistribution.zone1Minutes,
+                        zone2Minutes = strain.zoneDistribution.zone2Minutes,
+                        zone3Minutes = strain.zoneDistribution.zone3Minutes,
+                        zone4Minutes = strain.zoneDistribution.zone4Minutes,
+                        zone5Minutes = strain.zoneDistribution.zone5Minutes,
                         totalSleepMinutes = sleepMins,
                         sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
                         sleepEfficiencyPercent = sleepPerf.efficiencyPercent,
@@ -382,14 +572,270 @@ class HealthRepository(
                         awakeMinutes = awake,
                         sleepDebtMinutes = sleepPerf.sleepDebtMinutes,
                         isCalibrated = true,
-                        calibrationDaysCount = 14
+                        calibrationDaysCount = 28,
+                        isLiveHealthConnect = true,
+                        dataSourceNote = "Health Connect History"
                     )
                     dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(historicalSummary))
                 }
             } catch (e: Exception) {
-                // Continue with next day
+                // Ignore day exception
             }
         }
+    }
+
+    suspend fun inspectHealthConnectData(): HealthConnectRawReport = withContext(Dispatchers.IO) {
+        healthConnectManager.inspectAllHealthConnectData()
+    }
+
+    suspend fun saveTrackedActivity(
+        title: String,
+        exerciseTypeLabel: String,
+        exerciseTypeCode: Int,
+        startTime: Instant,
+        endTime: Instant,
+        durationSeconds: Long,
+        distanceKm: Double,
+        activeCalories: Int,
+        avgSpeedMps: Double
+    ): Pair<WorkoutSession, Boolean> = withContext(Dispatchers.IO) {
+        val today = LocalDate.now()
+        val durationMins = (durationSeconds / 60.0).toInt().coerceAtLeast(1)
+        val existingToday = dailySummaryDao.getSummaryForDateSync(today)?.toDomain()
+            ?: generateStarterDay(today, 0, userProfile)
+
+        val rhr = existingToday.restingHeartRate.coerceIn(45, 90)
+        val maxHr = userProfile.estimatedMaxHeartRate
+        val intensityFrac = when (exerciseTypeLabel.lowercase()) {
+            "running" -> if (avgSpeedMps > 3.1) 0.78 else 0.68
+            "cycling" -> 0.66
+            "hiit / cardio" -> 0.76
+            "strength training" -> 0.56
+            else -> 0.45 // walking
+        }
+        val estimatedAvgHr = (rhr + (maxHr - rhr) * intensityFrac).toInt().coerceIn(85, maxHr)
+        val estimatedMaxHr = (estimatedAvgHr + 18).coerceAtMost(maxHr)
+
+        val syntheticHrSamples = listOf(Pair(estimatedAvgHr, durationSeconds.toInt().coerceAtLeast(60)))
+        val workoutStrain = StrainEngine.calculateStrain(
+            heartRateSamples = syntheticHrSamples,
+            restingHeartRate = rhr,
+            maxHeartRate = maxHr,
+            sex = userProfile.biologicalSex,
+            activeCalories = activeCalories.toDouble(),
+            steps = if (exerciseTypeLabel == "Running" || exerciseTypeLabel == "Walking") (distanceKm * 1300).toInt() else 0
+        )
+
+        val roundedDist = kotlin.math.round(distanceKm * 100.0) / 100.0
+        val avgPace = if (roundedDist > 0.05) (durationSeconds / 60.0) / roundedDist else null
+        val workoutId = "verve_${startTime.toEpochMilli()}"
+
+        val workout = WorkoutSession(
+            id = workoutId,
+            title = title,
+            exerciseType = exerciseTypeLabel,
+            startTime = startTime,
+            endTime = endTime,
+            durationMinutes = durationMins,
+            avgHeartRate = estimatedAvgHr,
+            maxHeartRate = estimatedMaxHr,
+            caloriesBurned = activeCalories,
+            distanceKm = roundedDist,
+            avgPaceMinPerKm = avgPace,
+            strainScore = workoutStrain.strainScore,
+            trimp = workoutStrain.totalTrimp,
+            zoneDistribution = workoutStrain.zoneDistribution
+        )
+
+        workoutDao.insertWorkouts(listOf(WorkoutEntity.fromDomain(workout, today)))
+
+        val newCardioLoad = kotlin.math.round((existingToday.cardioLoad + workoutStrain.totalTrimp) * 10.0) / 10.0
+        val newTotalStrain = kotlin.math.round((21.0 * (1.0 - kotlin.math.exp(-newCardioLoad / 90.0))) * 10.0) / 10.0
+        val estimatedNewSteps = if (exerciseTypeLabel == "Running" || exerciseTypeLabel == "Walking") {
+            existingToday.steps + (roundedDist * 1320).toInt()
+        } else {
+            existingToday.steps
+        }
+
+        val pastSummaries = dailySummaryDao.getRecentSummariesSync(30)
+            .filter { it.date != today }
+            .map { it.toDomain() }
+        val (acuteLoad, chronicLoad, targetRange) = computeCardioLoadMetrics(
+            todayLoad = newCardioLoad,
+            pastSummaries = pastSummaries,
+            recoveryState = existingToday.recoveryState
+        )
+
+        val updatedToday = existingToday.copy(
+            distanceKm = kotlin.math.round((existingToday.distanceKm + roundedDist) * 100.0) / 100.0,
+            steps = estimatedNewSteps,
+            activeCalories = existingToday.activeCalories + activeCalories,
+            totalCalories = existingToday.totalCalories + activeCalories,
+            activeMinutes = existingToday.activeMinutes + durationMins,
+            cardioLoad = newCardioLoad,
+            acuteCardioLoad = acuteLoad,
+            chronicCardioLoad = chronicLoad,
+            targetCardioLoadMin = targetRange.first,
+            targetCardioLoadMax = targetRange.second,
+            zoneRestMinutes = existingToday.zoneRestMinutes + workoutStrain.zoneDistribution.restMinutes,
+            zone1Minutes = existingToday.zone1Minutes + workoutStrain.zoneDistribution.zone1Minutes,
+            zone2Minutes = existingToday.zone2Minutes + workoutStrain.zoneDistribution.zone2Minutes,
+            zone3Minutes = existingToday.zone3Minutes + workoutStrain.zoneDistribution.zone3Minutes,
+            zone4Minutes = existingToday.zone4Minutes + workoutStrain.zoneDistribution.zone4Minutes,
+            zone5Minutes = existingToday.zone5Minutes + workoutStrain.zoneDistribution.zone5Minutes,
+            strainScore = newTotalStrain.coerceIn(0.0, 21.0),
+            isLiveHealthConnect = true
+        )
+        dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(updatedToday))
+
+        val syncedToHealthConnect = healthConnectManager.writeWorkoutSession(
+            clientRecordId = workoutId,
+            title = title,
+            exerciseTypeInt = exerciseTypeCode,
+            startTime = startTime,
+            endTime = endTime,
+            distanceKm = roundedDist,
+            activeCaloriesKcal = activeCalories.toDouble()
+        )
+
+        Pair(workout, syncedToHealthConnect)
+    }
+
+    private fun computeCardioLoadMetrics(
+        todayLoad: Double,
+        pastSummaries: List<DailySummary>,
+        recoveryState: com.example.data.model.RecoveryState
+    ): Triple<Double, Double, Pair<Double, Double>> {
+        val sortedPast = pastSummaries.sortedByDescending { it.date }
+        val last6Days = sortedPast.take(6).map { it.cardioLoad }
+        val acutePool = listOf(todayLoad) + last6Days
+        val acute = kotlin.math.round(acutePool.average() * 10.0) / 10.0
+
+        val chronicPool = listOf(todayLoad) + sortedPast.take(27).map { it.cardioLoad }
+        val chronicRaw = if (chronicPool.isNotEmpty()) chronicPool.average() else todayLoad
+        val chronic = kotlin.math.round(chronicRaw.coerceAtLeast(10.0) * 10.0) / 10.0
+
+        val (minFactor, maxFactor) = when (recoveryState) {
+            com.example.data.model.RecoveryState.GREEN -> 0.95 to 1.40
+            com.example.data.model.RecoveryState.YELLOW -> 0.70 to 1.10
+            com.example.data.model.RecoveryState.RED -> 0.25 to 0.70
+        }
+        val targetMin = kotlin.math.round((chronic * minFactor) * 10.0) / 10.0
+        val targetMax = kotlin.math.round((chronic * maxFactor) * 10.0) / 10.0
+        return Triple(acute, chronic, Pair(targetMin, targetMax))
+    }
+
+    private fun mapExerciseTypeLabel(exerciseType: Int): String = when (exerciseType) {
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_RUNNING,
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_RUNNING_TREADMILL -> "Running"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_WALKING -> "Walking"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_BIKING,
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_BIKING_STATIONARY -> "Cycling"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING -> "HIIT / Cardio"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_WEIGHTLIFTING,
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_STRENGTH_TRAINING -> "Strength Training"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_YOGA -> "Yoga"
+        androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_HIKING -> "Hiking"
+        else -> "Workout"
+    }
+
+    suspend fun saveManualBiometrics(
+        hrv: Double,
+        rhr: Int,
+        sleepHours: Double,
+        steps: Int,
+        activeCalories: Int
+    ): DailySummary = withContext(Dispatchers.IO) {
+        val today = LocalDate.now()
+        val totalSleepMinutes = (sleepHours * 60).toInt().coerceAtLeast(120)
+        val deep = (totalSleepMinutes * 0.20).toInt()
+        val rem = (totalSleepMinutes * 0.22).toInt()
+        val awake = (totalSleepMinutes * 0.08).toInt()
+        val light = totalSleepMinutes - deep - rem - awake
+
+        val pastSummaries = dailySummaryDao.getRecentSummariesSync(30)
+        val pastHrv = pastSummaries.map { it.hrvRmssd }
+        val pastRhr = pastSummaries.map { it.restingHeartRate }
+
+        val recoveryResult = RecoveryEngine.calculateRecovery(
+            todayRmssd = hrv,
+            historicalRmssdList = pastHrv,
+            todayRhr = rhr,
+            historicalRhrList = pastRhr,
+            todaySleepMinutes = totalSleepMinutes,
+            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            todayRespiratoryRate = 14.5
+        )
+
+        val strainResult = StrainEngine.calculateStrain(
+            heartRateSamples = emptyList(),
+            restingHeartRate = rhr,
+            maxHeartRate = userProfile.estimatedMaxHeartRate,
+            sex = userProfile.biologicalSex,
+            activeCalories = activeCalories.toDouble(),
+            steps = steps
+        )
+
+        val sleepResult = SleepEngine.calculateSleepPerformance(
+            totalAsleepMinutes = totalSleepMinutes,
+            timeInBedMinutes = totalSleepMinutes + awake,
+            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            deepMinutes = deep,
+            remMinutes = rem,
+            lightMinutes = light,
+            awakeMinutes = awake
+        )
+
+        val manualDistanceKm = kotlin.math.round((steps * 0.00075) * 100.0) / 100.0
+        val manualCardioLoad = kotlin.math.round(strainResult.totalTrimp * 10.0) / 10.0
+        val pastDomains = pastSummaries.filter { it.date != today }.map { it.toDomain() }
+        val (acuteLoad, chronicLoad, targetRange) = computeCardioLoadMetrics(
+            todayLoad = manualCardioLoad,
+            pastSummaries = pastDomains,
+            recoveryState = recoveryResult.state
+        )
+
+        val summary = DailySummary(
+            date = today,
+            recoveryScore = recoveryResult.score,
+            recoveryState = recoveryResult.state,
+            strainScore = strainResult.strainScore,
+            targetStrainMin = recoveryResult.targetStrainMin,
+            targetStrainMax = recoveryResult.targetStrainMax,
+            sleepScore = sleepResult.sleepScore,
+            hrvRmssd = hrv,
+            hrvBaselineMean = recoveryResult.hrvBaselineMean,
+            hrvBaselineStdDev = recoveryResult.hrvBaselineStdDev,
+            restingHeartRate = rhr,
+            rhrBaselineMean = recoveryResult.rhrBaselineMean,
+            respiratoryRate = 14.5,
+            spo2 = 98.0,
+            skinTempDeltaCelsius = 0.0,
+            steps = steps,
+            distanceKm = manualDistanceKm,
+            activeCalories = activeCalories,
+            totalCalories = activeCalories + 1650,
+            activeMinutes = 45,
+            cardioLoad = manualCardioLoad,
+            acuteCardioLoad = acuteLoad,
+            chronicCardioLoad = chronicLoad,
+            targetCardioLoadMin = targetRange.first,
+            targetCardioLoadMax = targetRange.second,
+            totalSleepMinutes = totalSleepMinutes,
+            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepEfficiencyPercent = sleepResult.efficiencyPercent,
+            deepSleepMinutes = deep,
+            remSleepMinutes = rem,
+            lightSleepMinutes = light,
+            awakeMinutes = awake,
+            sleepDebtMinutes = sleepResult.sleepDebtMinutes,
+            isCalibrated = true,
+            calibrationDaysCount = 14,
+            isLiveHealthConnect = true
+        )
+
+        dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(summary))
+        summary
     }
 
     suspend fun seedInitialHistoricalData() = withContext(Dispatchers.IO) {
@@ -397,13 +843,11 @@ class HealthRepository(
         val list = mutableListOf<DailySummaryEntity>()
         val workouts = mutableListOf<WorkoutEntity>()
 
-        // Generate 14 days of realistic historical physiological data
         for (i in 13 downTo 0) {
             val date = today.minusDays(i.toLong())
             val summary = generateStarterDay(date, i, userProfile)
             list.add(DailySummaryEntity.fromDomain(summary))
 
-            // Add workouts for select days
             if (i in listOf(0, 1, 3, 5, 6, 8, 10, 12)) {
                 val workout = generateStarterWorkout(date, i, userProfile)
                 workouts.add(WorkoutEntity.fromDomain(workout, date))
@@ -413,8 +857,6 @@ class HealthRepository(
         dailySummaryDao.insertAll(list)
         workoutDao.insertWorkouts(workouts)
 
-        // Seed initial greeting message from AI Coach
-        val count = chatMessageDao.getAllMessages()
         val welcome = AiChatMessage(
             sender = MessageSender.COACH,
             text = """
@@ -433,12 +875,15 @@ class HealthRepository(
                 "How is my sleep debt doing?"
             )
         )
-        chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(welcome))
+        try {
+            chatMessageDao.insertMessage(ChatMessageEntity.fromDomain(welcome))
+        } catch (e: Exception) {
+            // Ignore
+        }
     }
 
     private fun generateStarterDay(date: LocalDate, daysAgo: Int, profile: UserProfile): DailySummary {
         val random = Random(date.toEpochDay())
-        // Realistic fluctuating HRV around baseline of 52ms
         val hrvBase = 52.0
         val hrvVariation = (random.nextDouble() - 0.48) * 18.0
         val hrv = (hrvBase + hrvVariation).coerceIn(32.0, 78.0)
@@ -474,7 +919,9 @@ class HealthRepository(
 
         val strainScore = if (daysAgo == 0) 11.8 else (8.0 + random.nextDouble() * 7.5).let { ((it * 10).toInt() / 10.0) }
         val steps = (7500 + random.nextInt(6000))
+        val distanceKm = kotlin.math.round((steps * 0.00076) * 100.0) / 100.0
         val activeCals = (strainScore * 42.0 + 150).toInt()
+        val cardioLoad = kotlin.math.round((activeCals / 6.8) * 10.0) / 10.0
 
         return DailySummary(
             date = date,
@@ -493,9 +940,15 @@ class HealthRepository(
             spo2 = ((spo2 * 10).toInt() / 10.0),
             skinTempDeltaCelsius = ((random.nextDouble() * 0.6 - 0.3) * 10).toInt() / 10.0,
             steps = steps,
+            distanceKm = distanceKm,
             activeCalories = activeCals,
             totalCalories = activeCals + 1750,
             activeMinutes = 48 + random.nextInt(35),
+            cardioLoad = cardioLoad,
+            acuteCardioLoad = 84.0,
+            chronicCardioLoad = 76.0,
+            targetCardioLoadMin = 65.0,
+            targetCardioLoadMax = 105.0,
             totalSleepMinutes = sleepDuration,
             sleepNeedMinutes = profile.targetSleepNeedMinutes,
             sleepEfficiencyPercent = sleepPerf.efficiencyPercent,
@@ -505,7 +958,8 @@ class HealthRepository(
             awakeMinutes = awake,
             sleepDebtMinutes = sleepPerf.sleepDebtMinutes,
             isCalibrated = 14 - daysAgo >= 7,
-            calibrationDaysCount = (14 - daysAgo).coerceAtMost(30)
+            calibrationDaysCount = (14 - daysAgo).coerceAtMost(30),
+            isLiveHealthConnect = false
         )
     }
 
@@ -551,26 +1005,37 @@ class HealthRepository(
         chatMessageDao.deleteAll()
     }
 
+    suspend fun clearMockDataAndSync(): HealthSyncSummary = withContext(Dispatchers.IO) {
+        dailySummaryDao.deleteAll()
+        workoutDao.deleteAll()
+        syncData()
+    }
+
     suspend fun exportDataAsJson(): String = withContext(Dispatchers.IO) {
-        val summaries = dailySummaryDao.getRecentSummariesSync(100)
-        val json = JSONObject()
-        json.put("app", "Verve Health")
-        json.put("exportedAt", Instant.now().toString())
-        val arr = JSONArray()
-        for (s in summaries) {
-            val item = JSONObject().apply {
-                put("date", s.date.toString())
-                put("recoveryScore", s.recoveryScore)
-                put("strainScore", s.strainScore)
-                put("sleepScore", s.sleepScore)
-                put("hrvRmssd", s.hrvRmssd)
-                put("restingHeartRate", s.restingHeartRate)
-                put("totalSleepMinutes", s.totalSleepMinutes)
-                put("steps", s.steps)
+        try {
+            val summaries = dailySummaryDao.getRecentSummariesSync(100)
+            val json = JSONObject()
+            json.put("app", "Verve Health")
+            json.put("exportedAt", Instant.now().toString())
+            val arr = JSONArray()
+            for (s in summaries) {
+                val item = JSONObject().apply {
+                    put("date", s.date.toString())
+                    put("recoveryScore", s.recoveryScore)
+                    put("strainScore", s.strainScore)
+                    put("sleepScore", s.sleepScore)
+                    put("hrvRmssd", s.hrvRmssd)
+                    put("restingHeartRate", s.restingHeartRate)
+                    put("totalSleepMinutes", s.totalSleepMinutes)
+                    put("steps", s.steps)
+                    put("isLiveHealthConnect", s.isLiveHealthConnect)
+                }
+                arr.put(item)
             }
-            arr.put(item)
+            json.put("dailySummaries", arr)
+            json.toString(2)
+        } catch (e: Exception) {
+            "{\"error\": \"Export failed: ${e.message}\"}"
         }
-        json.put("dailySummaries", arr)
-        json.toString(2)
     }
 }

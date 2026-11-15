@@ -27,10 +27,22 @@ data class DailySummaryEntity(
     val skinTempDeltaCelsius: Double,
     
     val steps: Int,
+    val distanceKm: Double = 0.0,
     val activeCalories: Int,
     val totalCalories: Int,
     val activeMinutes: Int,
-    
+    val cardioLoad: Double = 0.0,
+    val acuteCardioLoad: Double = 0.0,
+    val chronicCardioLoad: Double = 0.0,
+    val targetCardioLoadMin: Double = 25.0,
+    val targetCardioLoadMax: Double = 85.0,
+    val zoneRestMinutes: Int = 0,
+    val zone1Minutes: Int = 0,
+    val zone2Minutes: Int = 0,
+    val zone3Minutes: Int = 0,
+    val zone4Minutes: Int = 0,
+    val zone5Minutes: Int = 0,
+
     val totalSleepMinutes: Int,
     val sleepNeedMinutes: Int,
     val sleepEfficiencyPercent: Int,
@@ -39,9 +51,11 @@ data class DailySummaryEntity(
     val lightSleepMinutes: Int,
     val awakeMinutes: Int,
     val sleepDebtMinutes: Int,
-    
+
     val isCalibrated: Boolean,
-    val calibrationDaysCount: Int
+    val calibrationDaysCount: Int,
+    val isLiveHealthConnect: Boolean = false,
+    val dataSourceNote: String = ""
 ) {
     fun toDomain(): DailySummary = DailySummary(
         date = date,
@@ -60,9 +74,21 @@ data class DailySummaryEntity(
         spo2 = spo2,
         skinTempDeltaCelsius = skinTempDeltaCelsius,
         steps = steps,
+        distanceKm = distanceKm,
         activeCalories = activeCalories,
         totalCalories = totalCalories,
         activeMinutes = activeMinutes,
+        cardioLoad = cardioLoad,
+        acuteCardioLoad = acuteCardioLoad,
+        chronicCardioLoad = chronicCardioLoad,
+        targetCardioLoadMin = targetCardioLoadMin,
+        targetCardioLoadMax = targetCardioLoadMax,
+        zoneRestMinutes = zoneRestMinutes,
+        zone1Minutes = zone1Minutes,
+        zone2Minutes = zone2Minutes,
+        zone3Minutes = zone3Minutes,
+        zone4Minutes = zone4Minutes,
+        zone5Minutes = zone5Minutes,
         totalSleepMinutes = totalSleepMinutes,
         sleepNeedMinutes = sleepNeedMinutes,
         sleepEfficiencyPercent = sleepEfficiencyPercent,
@@ -72,7 +98,9 @@ data class DailySummaryEntity(
         awakeMinutes = awakeMinutes,
         sleepDebtMinutes = sleepDebtMinutes,
         isCalibrated = isCalibrated,
-        calibrationDaysCount = calibrationDaysCount
+        calibrationDaysCount = calibrationDaysCount,
+        isLiveHealthConnect = isLiveHealthConnect,
+        dataSourceNote = dataSourceNote
     )
 
     companion object {
@@ -93,9 +121,21 @@ data class DailySummaryEntity(
             spo2 = domain.spo2,
             skinTempDeltaCelsius = domain.skinTempDeltaCelsius,
             steps = domain.steps,
+            distanceKm = domain.distanceKm,
             activeCalories = domain.activeCalories,
             totalCalories = domain.totalCalories,
             activeMinutes = domain.activeMinutes,
+            cardioLoad = domain.cardioLoad,
+            acuteCardioLoad = domain.acuteCardioLoad,
+            chronicCardioLoad = domain.chronicCardioLoad,
+            targetCardioLoadMin = domain.targetCardioLoadMin,
+            targetCardioLoadMax = domain.targetCardioLoadMax,
+            zoneRestMinutes = domain.zoneRestMinutes,
+            zone1Minutes = domain.zone1Minutes,
+            zone2Minutes = domain.zone2Minutes,
+            zone3Minutes = domain.zone3Minutes,
+            zone4Minutes = domain.zone4Minutes,
+            zone5Minutes = domain.zone5Minutes,
             totalSleepMinutes = domain.totalSleepMinutes,
             sleepNeedMinutes = domain.sleepNeedMinutes,
             sleepEfficiencyPercent = domain.sleepEfficiencyPercent,
@@ -105,7 +145,9 @@ data class DailySummaryEntity(
             awakeMinutes = domain.awakeMinutes,
             sleepDebtMinutes = domain.sleepDebtMinutes,
             isCalibrated = domain.isCalibrated,
-            calibrationDaysCount = domain.calibrationDaysCount
+            calibrationDaysCount = domain.calibrationDaysCount,
+            isLiveHealthConnect = domain.isLiveHealthConnect,
+            dataSourceNote = domain.dataSourceNote
         )
     }
 }

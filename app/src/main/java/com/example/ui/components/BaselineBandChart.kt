@@ -120,14 +120,17 @@ fun BaselineBandChart(
             val bandEndFraction = if (bandEndRaw.isNaN()) 0.75f else bandEndRaw.coerceIn(bandStartFraction, 1f)
 
             val bandLeft = (canvasWidth * bandStartFraction).coerceIn(0f, canvasWidth)
-            val bandWidth = (canvasWidth * (bandEndFraction - bandStartFraction)).coerceAtLeast(16f).coerceAtMost(canvasWidth - bandLeft)
+            val availableWidth = (canvasWidth - bandLeft).coerceAtLeast(0f)
+            val bandWidth = (canvasWidth * (bandEndFraction - bandStartFraction)).coerceIn(0f, availableWidth)
 
-            drawRoundRect(
-                color = Color(0xFF3B82F6).copy(alpha = 0.35f),
-                topLeft = Offset(bandLeft, canvasHeight * 0.20f),
-                size = Size(bandWidth, (canvasHeight * 0.60f).coerceAtLeast(4f)),
-                cornerRadius = CornerRadius(6f, 6f)
-            )
+            if (bandWidth > 0f) {
+                drawRoundRect(
+                    color = Color(0xFF3B82F6).copy(alpha = 0.35f),
+                    topLeft = Offset(bandLeft, canvasHeight * 0.20f),
+                    size = Size(bandWidth, (canvasHeight * 0.60f).coerceAtLeast(4f)),
+                    cornerRadius = CornerRadius(6f.coerceAtMost(bandWidth / 2f), 6f)
+                )
+            }
 
             // 3. Baseline Mean Center Line
             val meanRaw = ((safeMean - minDisplay) / range).toFloat()

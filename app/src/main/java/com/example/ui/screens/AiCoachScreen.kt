@@ -83,8 +83,10 @@ fun AiCoachScreen(
     }
 
     // Auto-send initial prompt if provided and not already asked
+    var lastSentInitialPrompt by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(initialPrompt) {
-        if (!initialPrompt.isNullOrBlank()) {
+        if (!initialPrompt.isNullOrBlank() && initialPrompt != lastSentInitialPrompt) {
+            lastSentInitialPrompt = initialPrompt
             viewModel.sendChatMessage(initialPrompt)
             inputText = ""
         }
