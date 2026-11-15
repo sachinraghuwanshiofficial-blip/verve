@@ -3,9 +3,11 @@ package com.example.data.repository
 import android.content.Context
 import androidx.health.connect.client.records.SleepSessionRecord
 import com.example.data.ai.GeminiCoachService
+import com.example.data.engine.HealthConnectAnalyticsEngine
 import com.example.data.engine.RecoveryEngine
 import com.example.data.engine.SleepEngine
 import com.example.data.engine.StrainEngine
+import com.example.data.engine.VerveAnalyticsSnapshot
 import com.example.data.healthconnect.HealthConnectManager
 import com.example.data.healthconnect.HealthConnectRawReport
 import com.example.data.healthconnect.HealthSyncSummary
@@ -17,10 +19,14 @@ import com.example.data.model.AiChatMessage
 import com.example.data.model.DailySummary
 import com.example.data.model.HeartRateZoneDistribution
 import com.example.data.model.MessageSender
+import com.example.data.model.SleepTimelineSerializer
 import com.example.data.model.UserProfile
 import com.example.data.model.WorkoutSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -42,9 +48,66 @@ class HealthRepository(
 
     var userProfile: UserProfile = UserProfile()
 
+    private val _analyticsSnapshot = MutableStateFlow(buildStarterAnalytics(LocalDate.now()))
+    val analyticsSnapshot: StateFlow<VerveAnalyticsSnapshot> = _analyticsSnapshot.asStateFlow()
+
     fun getDefaultTodaySummary(): DailySummary {
         val today = LocalDate.now()
         return generateStarterDay(today, 0, userProfile)
+    }
+
+    private fun buildStarterAnalytics(date: LocalDate): VerveAnalyticsSnapshot {
+        val preview = HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle(date)
+        val starterSummaries = (6 downTo 0).map { offset ->
+            generateStarterDay(date.minusDays(offset.toLong()), offset, userProfile)
+        }
+        val todayStarter = starterSummaries.last()
+        val (energyCurve, workoutMarkers) = HealthConnectAnalyticsEngine.computeEnergyBankTrajectory(
+            startRecoveryPercent = todayStarter.recoveryScore,
+            date = date,
+            hrSamples = preview.hrSamples,
+            workouts = preview.workouts,
+            restingHeartRate = preview.restingHr,
+            maxHeartRate = userProfile.estimatedMaxHeartRate,
+            activeCalories = preview.activeCalories
+        )
+        val healthMonitor = HealthConnectAnalyticsEngine.computeHealthMonitor(
+            currentHrv = preview.hrvRmssd,
+            currentRhr = preview.restingHr,
+            currentRr = preview.respiratoryRate,
+            currentSpo2 = preview.spo2,
+            history7d = starterSummaries
+        )
+        val stressBreakdown = HealthConnectAnalyticsEngine.classifyStressAndMovement(
+            date = date,
+            hrSamples = preview.hrSamples,
+            timedSteps = preview.timedSteps,
+            workouts = preview.workouts,
+            sleepStartMillis = preview.sleepSession.startTime.toEpochMilli(),
+            sleepEndMillis = preview.sleepSession.endTime.toEpochMilli(),
+            restingHeartRate = preview.restingHr
+        )
+        val sleepConsistency = HealthConnectAnalyticsEngine.computeSleepConsistency(
+            summaries7d = starterSummaries,
+            sleepNeedMinutes = userProfile.targetSleepNeedMinutes
+        )
+        val cardioAcwr = HealthConnectAnalyticsEngine.computeTrainingStatus(
+            acute7dLoad = todayStarter.acuteCardioLoad,
+            chronic28dLoad = todayStarter.chronicCardioLoad,
+            workouts = preview.workouts,
+            totalDailyStrain = todayStarter.strainScore
+        )
+        return VerveAnalyticsSnapshot(
+            date = date,
+            energyTrajectory = energyCurve,
+            workoutMarkers = workoutMarkers,
+            currentEnergyPercent = energyCurve.lastOrNull()?.energyPercent ?: todayStarter.recoveryScore,
+            healthMonitorVitals = healthMonitor,
+            stressBreakdown = stressBreakdown,
+            sleepConsistency = sleepConsistency,
+            cardioAcwr = cardioAcwr,
+            isSampleSeeded = true
+        )
     }
 
     fun getTodaySummary(): Flow<DailySummary?> {
@@ -174,6 +237,9 @@ class HealthRepository(
         val liveSleepRecords = healthConnectManager.readSleepSessions(sleepWindowStart, endOfDay)
         val liveWorkouts = healthConnectManager.readWorkouts(startOfDay, endOfDay)
         val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay)
+        val timestampedHrSamples = healthConnectManager.readTimestampedHeartRateSamples(startOfDay, endOfDay)
+        val timedSteps = healthConnectManager.readTimedSteps(startOfDay, endOfDay)
+        val optionalBiometrics = healthConnectManager.readOptionalBiometrics(startOfDay, endOfDay)
 
         val todaySleepSessions = liveSleepRecords.filter {
             it.endTime.isAfter(startOfDay.minus(4, ChronoUnit.HOURS))
@@ -219,51 +285,33 @@ class HealthRepository(
         val activeCalories = liveActiveCals
         val totalCalories = if (liveTotalCals > 0.0) liveTotalCals.toInt() else activeCalories.toInt()
 
-        // 2. Sleep processing from real Health Connect sessions
-        var totalSleepMinutes = 0
-        var deepMinutes = 0
-        var remMinutes = 0
-        var lightMinutes = 0
-        var awakeMinutes = 0
-
-        if (todaySleepSessions.isNotEmpty()) {
-            for (session in todaySleepSessions) {
-                val sessionMinutes = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(0)
-                if (session.stages.isNotEmpty()) {
-                    var sessionDeep = 0
-                    var sessionRem = 0
-                    var sessionLight = 0
-                    var sessionAwake = 0
-                    for (stage in session.stages) {
-                        val stageMinutes = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt().coerceAtLeast(0)
-                        when (stage.stage) {
-                            SleepSessionRecord.STAGE_TYPE_DEEP -> sessionDeep += stageMinutes
-                            SleepSessionRecord.STAGE_TYPE_REM -> sessionRem += stageMinutes
-                            SleepSessionRecord.STAGE_TYPE_LIGHT,
-                            SleepSessionRecord.STAGE_TYPE_SLEEPING -> sessionLight += stageMinutes
-                            SleepSessionRecord.STAGE_TYPE_AWAKE,
-                            SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> sessionAwake += stageMinutes
-                            else -> sessionLight += stageMinutes
-                        }
-                    }
-                    val asleepFromStages = sessionDeep + sessionRem + sessionLight
-                    totalSleepMinutes += if (asleepFromStages > 0) asleepFromStages else (sessionMinutes - sessionAwake).coerceAtLeast(0)
-                    deepMinutes += sessionDeep
-                    remMinutes += sessionRem
-                    lightMinutes += sessionLight
-                    awakeMinutes += sessionAwake
-                } else {
-                    totalSleepMinutes += sessionMinutes
-                    val d = (sessionMinutes * 0.20).toInt()
-                    val r = (sessionMinutes * 0.22).toInt()
-                    val a = (sessionMinutes * 0.08).toInt()
-                    deepMinutes += d
-                    remMinutes += r
-                    awakeMinutes += a
-                    lightMinutes += (sessionMinutes - d - r - a).coerceAtLeast(0)
-                }
-            }
+        // 2. Sleep Architecture processing from Health Connect sessions (main sleep vs naps + HR/HRV window correlation)
+        val mainSleepCandidate = todaySleepSessions.maxByOrNull {
+            ChronoUnit.MINUTES.between(it.startTime, it.endTime)
         }
+        val sleepHrCurve = if (mainSleepCandidate != null) {
+            healthConnectManager.readSleepHeartRateCurve(mainSleepCandidate.startTime, mainSleepCandidate.endTime)
+        } else {
+            emptyList()
+        }
+        val overnightSessionHrv = if (mainSleepCandidate != null) {
+            healthConnectManager.readNightlyHrv(mainSleepCandidate.startTime, mainSleepCandidate.endTime) ?: liveHrv
+        } else {
+            liveHrv
+        }
+        val resolvedHrv = overnightSessionHrv ?: defaultHrv
+        val parsedSleep = SleepEngine.parseSleepSessions(
+            sessions = todaySleepSessions,
+            hrCurve = sleepHrCurve,
+            daytimeRhr = rhr
+        )
+        val mainSleep = parsedSleep.mainSession
+        val totalSleepMinutes = mainSleep?.totalSleepMinutes ?: 0
+        val deepMinutes = mainSleep?.deepMinutes ?: 0
+        val remMinutes = mainSleep?.remMinutes ?: 0
+        val lightMinutes = mainSleep?.lightMinutes ?: 0
+        val awakeMinutes = mainSleep?.awakeMinutes ?: 0
+        val timeInBedMinutes = mainSleep?.timeInBedMinutes ?: 0
 
         // 3. Heart rate & strain
         val strainResult = StrainEngine.calculateStrain(
@@ -321,15 +369,18 @@ class HealthRepository(
             workoutDao.insertWorkouts(workoutsList)
         }
 
-        // 5. Calculate Sleep Performance
+        // 5. Calculate Upgraded Composite Sleep Performance (50/25/15/10 + Nap Debt Credit)
         val sleepResult = SleepEngine.calculateSleepPerformance(
             totalAsleepMinutes = totalSleepMinutes,
-            timeInBedMinutes = totalSleepMinutes + awakeMinutes,
+            timeInBedMinutes = timeInBedMinutes,
             sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
             deepMinutes = deepMinutes,
             remMinutes = remMinutes,
             lightMinutes = lightMinutes,
-            awakeMinutes = awakeMinutes
+            awakeMinutes = awakeMinutes,
+            fullInterruptionsCount = mainSleep?.continuity?.fullInterruptionsCount ?: 0,
+            briefWakeUpsCount = mainSleep?.continuity?.briefWakeUpsCount ?: 0,
+            napMinutes = parsedSleep.napMinutes
         )
 
         // 6. Calculate Recovery against historical live baseline
@@ -337,11 +388,11 @@ class HealthRepository(
         val pastRhr = livePastSummaries.map { it.restingHeartRate }
 
         val recoveryResult = RecoveryEngine.calculateRecovery(
-            todayRmssd = hrv,
+            todayRmssd = resolvedHrv,
             historicalRmssdList = pastHrv,
             todayRhr = rhr,
             historicalRhrList = pastRhr,
-            todaySleepMinutes = totalSleepMinutes,
+            todaySleepMinutes = totalSleepMinutes + parsedSleep.napMinutes,
             sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
             todayRespiratoryRate = rr
         )
@@ -376,7 +427,7 @@ class HealthRepository(
             targetStrainMin = recoveryResult.targetStrainMin,
             targetStrainMax = recoveryResult.targetStrainMax,
             sleepScore = sleepResult.sleepScore,
-            hrvRmssd = hrv,
+            hrvRmssd = resolvedHrv,
             hrvBaselineMean = recoveryResult.hrvBaselineMean,
             hrvBaselineStdDev = recoveryResult.hrvBaselineStdDev,
             restingHeartRate = rhr,
@@ -408,6 +459,21 @@ class HealthRepository(
             lightSleepMinutes = lightMinutes,
             awakeMinutes = awakeMinutes,
             sleepDebtMinutes = sleepResult.sleepDebtMinutes,
+            sleepStartTimeMillis = mainSleep?.startTime?.toEpochMilli() ?: 0L,
+            sleepEndTimeMillis = mainSleep?.endTime?.toEpochMilli() ?: 0L,
+            napSleepMinutes = parsedSleep.napMinutes,
+            napCount = parsedSleep.napCount,
+            sleepLatencyMinutes = mainSleep?.continuity?.latencyMinutes ?: 0,
+            wasoMinutes = mainSleep?.continuity?.wasoMinutes ?: 0,
+            fullInterruptionsCount = mainSleep?.continuity?.fullInterruptionsCount ?: 0,
+            fullInterruptionsMinutes = mainSleep?.continuity?.fullInterruptionsMinutes ?: 0,
+            briefWakeUpsCount = mainSleep?.continuity?.briefWakeUpsCount ?: 0,
+            briefWakeUpsMinutes = mainSleep?.continuity?.briefWakeUpsMinutes ?: 0,
+            lowestOvernightHr = mainSleep?.lowestOvernightHr ?: 0,
+            avgSleepingHr = mainSleep?.avgSleepingHr ?: 0,
+            overnightHrDipPercent = mainSleep?.overnightHrDipPercent ?: 0.0,
+            sleepStagesJson = mainSleep?.let { SleepTimelineSerializer.encodeStages(it.stages) } ?: "",
+            sleepHrCurveJson = mainSleep?.let { SleepTimelineSerializer.encodeHrCurve(it.hrCurve) } ?: "",
             isCalibrated = livePastSummaries.size >= 7,
             calibrationDaysCount = livePastSummaries.size.coerceAtMost(30),
             isLiveHealthConnect = true,
@@ -415,6 +481,56 @@ class HealthRepository(
         )
 
         dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(summary))
+
+        val domainWorkouts = workoutsList.map { it.toDomain() }
+        val recent7Summaries = (livePastSummaries.takeLast(6).map { it.toDomain() } + summary)
+        val (energyCurve, workoutMarkers) = HealthConnectAnalyticsEngine.computeEnergyBankTrajectory(
+            startRecoveryPercent = summary.recoveryScore,
+            date = today,
+            hrSamples = timestampedHrSamples,
+            workouts = domainWorkouts,
+            restingHeartRate = rhr,
+            maxHeartRate = userProfile.estimatedMaxHeartRate,
+            activeCalories = computedActiveCals
+        )
+        val healthMonitor = HealthConnectAnalyticsEngine.computeHealthMonitor(
+            currentHrv = resolvedHrv,
+            currentRhr = rhr,
+            currentRr = rr,
+            currentSpo2 = spo2,
+            history7d = recent7Summaries
+        )
+        val stressBreakdown = HealthConnectAnalyticsEngine.classifyStressAndMovement(
+            date = today,
+            hrSamples = timestampedHrSamples,
+            timedSteps = timedSteps,
+            workouts = domainWorkouts,
+            sleepStartMillis = summary.sleepStartTimeMillis,
+            sleepEndMillis = summary.sleepEndTimeMillis,
+            restingHeartRate = rhr
+        )
+        val sleepConsistency = HealthConnectAnalyticsEngine.computeSleepConsistency(
+            summaries7d = recent7Summaries,
+            sleepNeedMinutes = userProfile.targetSleepNeedMinutes
+        )
+        val cardioAcwr = HealthConnectAnalyticsEngine.computeTrainingStatus(
+            acute7dLoad = acuteLoad,
+            chronic28dLoad = chronicLoad,
+            workouts = domainWorkouts,
+            totalDailyStrain = strainResult.strainScore
+        )
+        _analyticsSnapshot.value = VerveAnalyticsSnapshot(
+            date = today,
+            energyTrajectory = energyCurve,
+            workoutMarkers = workoutMarkers,
+            currentEnergyPercent = energyCurve.lastOrNull()?.energyPercent ?: summary.recoveryScore,
+            healthMonitorVitals = healthMonitor,
+            stressBreakdown = stressBreakdown,
+            sleepConsistency = sleepConsistency,
+            cardioAcwr = cardioAcwr,
+            optionalBiometrics = optionalBiometrics,
+            isSampleSeeded = !hasAnyRealData
+        )
 
         val distFormatted = String.format(java.util.Locale.US, "%.2f", summary.distanceKm)
         val message = if (hasAnyRealData) {
@@ -429,7 +545,7 @@ class HealthRepository(
             distanceKm = summary.distanceKm,
             totalSleepMinutes = totalSleepMinutes,
             restingHeartRate = liveRhr,
-            hrvRmssd = liveHrv,
+            hrvRmssd = overnightSessionHrv,
             activeCalories = computedActiveCals.toDouble(),
             totalCalories = summary.totalCalories.toDouble(),
             workoutsCount = workoutsList.size,
@@ -891,20 +1007,24 @@ class HealthRepository(
         val rr = 14.2 + (random.nextDouble() * 1.6)
         val spo2 = 97.0 + (random.nextDouble() * 2.5)
 
-        val sleepDuration = (7 * 60 + random.nextInt(90) - 20).coerceIn(320, 540)
-        val deep = (sleepDuration * 0.20 + random.nextInt(20) - 10).toInt()
-        val rem = (sleepDuration * 0.22 + random.nextInt(20) - 10).toInt()
-        val awake = random.nextInt(35) + 20
-        val light = sleepDuration - deep - rem
+        val previewSleep = if (daysAgo == 0) SleepEngine.generatePreviewSleepData(date) else null
+        val sleepDuration = previewSleep?.totalSleepMinutes ?: (7 * 60 + random.nextInt(90) - 20).coerceIn(320, 540)
+        val deep = previewSleep?.deepMinutes ?: (sleepDuration * 0.20 + random.nextInt(20) - 10).toInt()
+        val rem = previewSleep?.remMinutes ?: (sleepDuration * 0.22 + random.nextInt(20) - 10).toInt()
+        val awake = previewSleep?.awakeMinutes ?: (random.nextInt(20) + 8)
+        val light = previewSleep?.lightMinutes ?: (sleepDuration - deep - rem)
+        val timeInBed = previewSleep?.timeInBedMinutes ?: (sleepDuration + awake)
 
         val sleepPerf = SleepEngine.calculateSleepPerformance(
             totalAsleepMinutes = sleepDuration,
-            timeInBedMinutes = sleepDuration + awake,
+            timeInBedMinutes = timeInBed,
             sleepNeedMinutes = profile.targetSleepNeedMinutes,
             deepMinutes = deep,
             remMinutes = rem,
             lightMinutes = light,
-            awakeMinutes = awake
+            awakeMinutes = awake,
+            fullInterruptionsCount = previewSleep?.continuity?.fullInterruptionsCount ?: 0,
+            briefWakeUpsCount = previewSleep?.continuity?.briefWakeUpsCount ?: 2
         )
 
         val recoveryResult = RecoveryEngine.calculateRecovery(
@@ -922,6 +1042,8 @@ class HealthRepository(
         val distanceKm = kotlin.math.round((steps * 0.00076) * 100.0) / 100.0
         val activeCals = (strainScore * 42.0 + 150).toInt()
         val cardioLoad = kotlin.math.round((activeCals / 6.8) * 10.0) / 10.0
+
+        val sleepTimelineSample = previewSleep ?: SleepEngine.generatePreviewSleepData(date)
 
         return DailySummary(
             date = date,
@@ -957,6 +1079,21 @@ class HealthRepository(
             lightSleepMinutes = light,
             awakeMinutes = awake,
             sleepDebtMinutes = sleepPerf.sleepDebtMinutes,
+            sleepStartTimeMillis = sleepTimelineSample.startTime.toEpochMilli(),
+            sleepEndTimeMillis = sleepTimelineSample.endTime.toEpochMilli(),
+            napSleepMinutes = sleepTimelineSample.napMinutes,
+            napCount = sleepTimelineSample.napCount,
+            sleepLatencyMinutes = sleepTimelineSample.continuity.latencyMinutes,
+            wasoMinutes = sleepTimelineSample.continuity.wasoMinutes,
+            fullInterruptionsCount = sleepTimelineSample.continuity.fullInterruptionsCount,
+            fullInterruptionsMinutes = sleepTimelineSample.continuity.fullInterruptionsMinutes,
+            briefWakeUpsCount = sleepTimelineSample.continuity.briefWakeUpsCount,
+            briefWakeUpsMinutes = sleepTimelineSample.continuity.briefWakeUpsMinutes,
+            lowestOvernightHr = sleepTimelineSample.lowestOvernightHr,
+            avgSleepingHr = sleepTimelineSample.avgSleepingHr,
+            overnightHrDipPercent = sleepTimelineSample.overnightHrDipPercent,
+            sleepStagesJson = SleepTimelineSerializer.encodeStages(sleepTimelineSample.stages),
+            sleepHrCurveJson = SleepTimelineSerializer.encodeHrCurve(sleepTimelineSample.hrCurve),
             isCalibrated = 14 - daysAgo >= 7,
             calibrationDaysCount = (14 - daysAgo).coerceAtMost(30),
             isLiveHealthConnect = false

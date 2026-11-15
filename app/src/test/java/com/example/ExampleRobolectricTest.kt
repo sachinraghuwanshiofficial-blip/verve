@@ -318,4 +318,80 @@ class ExampleRobolectricTest {
         assertEquals(before.activeCalories + 350, after.activeCalories)
         assertTrue("Cardio load should increase after saving a workout", after.cardioLoad > before.cardioLoad)
     }
+
+    @Test
+    fun `test upgraded sleep architecture screen shows hero pills hypnogram continuity and insights`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val viewModel = VerveViewModel(context)
+        kotlinx.coroutines.runBlocking {
+            viewModel.repository.deleteAllData()
+            viewModel.repository.seedInitialHistoricalData()
+        }
+
+        composeTestRule.setContent {
+            SleepDetailScreen(
+                viewModel = viewModel,
+                onNavigateBack = {},
+                onOpenAiCoach = {}
+            )
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("sleep_detail_screen").assertExists()
+        composeTestRule.onNodeWithTag("sleep_hero_card").assertExists()
+        composeTestRule.onNodeWithTag("sleep_window_pill").assertExists()
+        composeTestRule.onNodeWithTag("hr_dip_pill").assertExists()
+        composeTestRule.onNodeWithTag("sleep_hypnogram_card").assertExists()
+
+        composeTestRule.onNodeWithTag("sleep_detail_screen")
+            .performScrollToNode(hasTestTag("sleep_continuity_card"))
+        composeTestRule.onNodeWithTag("sleep_continuity_card").assertExists()
+
+        composeTestRule.onNodeWithTag("sleep_detail_screen")
+            .performScrollToNode(hasTestTag("sleep_consistency_card"))
+        composeTestRule.onNodeWithTag("sleep_consistency_card").assertExists()
+
+        composeTestRule.onNodeWithTag("sleep_detail_screen")
+            .performScrollToNode(hasTestTag("restorative_insights_card"))
+        composeTestRule.onNodeWithTag("restorative_insights_card").assertExists()
+        composeTestRule.onNodeWithTag("sleep_debt_insight").assertExists()
+    }
+
+    @Test
+    fun `test bevel command center cards render on Today and ACWR gauge renders on Strain`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+        val viewModel = VerveViewModel(context)
+        kotlinx.coroutines.runBlocking {
+            viewModel.repository.deleteAllData()
+            viewModel.repository.seedInitialHistoricalData()
+        }
+
+        composeTestRule.setContent {
+            VerveApp(viewModel = viewModel)
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithTag("today_screen")
+            .performScrollToNode(hasTestTag("energy_bank_card"))
+        composeTestRule.onNodeWithTag("energy_bank_card").assertExists()
+
+        composeTestRule.onNodeWithTag("today_screen")
+            .performScrollToNode(hasTestTag("health_monitor_card"))
+        composeTestRule.onNodeWithTag("health_monitor_card").assertExists()
+
+        composeTestRule.onNodeWithTag("today_screen")
+            .performScrollToNode(hasTestTag("stress_movement_card"))
+        composeTestRule.onNodeWithTag("stress_movement_card").assertExists()
+
+        composeTestRule.onNodeWithTag("today_screen")
+            .performScrollToNode(hasTestTag("optional_health_modules_card"))
+        composeTestRule.onNodeWithTag("optional_health_modules_card").assertExists()
+
+        // Switch to Strain tab and verify ACWR Training Status Gauge renders
+        composeTestRule.onNodeWithTag("nav_item_strain").performClick()
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("strain_detail_screen")
+            .performScrollToNode(hasTestTag("training_status_gauge_card"))
+        composeTestRule.onNodeWithTag("training_status_gauge_card").assertExists()
+    }
 }

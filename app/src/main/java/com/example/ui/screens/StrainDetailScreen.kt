@@ -41,6 +41,9 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,7 +55,9 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.HeartRateZoneDistribution
 import com.example.ui.VerveViewModel
 import com.example.ui.components.SingleRingGauge
+import com.example.ui.components.TrainingStatusGaugeCard
 import com.example.ui.components.ZoneBarChart
+import com.example.ui.theme.BevelCanvas
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
 import com.example.ui.theme.DarkSurfaceElevated
@@ -74,10 +79,13 @@ fun StrainDetailScreen(
 ) {
     val todaySummary by viewModel.todaySummary.collectAsState()
     val workouts by viewModel.todayWorkouts.collectAsState()
+    val analytics by viewModel.analyticsSnapshot.collectAsState()
+    var expandedWorkoutId by remember { mutableStateOf<String?>(null) }
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
+            .background(BevelCanvas)
             .testTag("strain_detail_screen"),
         contentPadding = PaddingValues(bottom = 90.dp)
     ) {
@@ -191,6 +199,15 @@ fun StrainDetailScreen(
                         }
                     }
                 }
+            }
+
+            // ACWR Training Status Gauge & Workout vs NEAT Split
+            item {
+                Spacer(modifier = Modifier.height(16.dp))
+                TrainingStatusGaugeCard(
+                    acwr = analytics.cardioAcwr,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
             }
 
             // Cardio Load & Distance / Calories Summary Card
@@ -465,11 +482,16 @@ fun StrainDetailScreen(
                     }
                 }
             } else {
-                items(workouts) { workout ->
+                items(workouts, key = { it.id }) { workout ->
+                    val isExpanded = expandedWorkoutId == workout.id || workouts.size == 1
                     Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
+                            .clickable {
+                                expandedWorkoutId = if (expandedWorkoutId == workout.id) null else workout.id
+                            }
+                            .testTag("workout_history_card_${workout.id}"),
                         shape = RoundedCornerShape(16.dp),
                         colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
                         border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(DarkBorder))
@@ -535,7 +557,7 @@ fun StrainDetailScreen(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.SpaceBetween
                             ) {
-                                MetricColumn(label = "Avg HR", value = "${workout.avgHeartRate} bpm")
+                                MetricColumn(label = "Avg / Peak HR", value = "${workout.avgHeartRate} / ${workout.maxHeartRate}")
                                 if (workout.distanceKm > 0.0) {
                                     MetricColumn(label = "Distance", value = String.format(Locale.US, "%.2f km", workout.distanceKm))
                                     val pace = workout.avgPaceMinPerKm
@@ -549,10 +571,20 @@ fun StrainDetailScreen(
                                         MetricColumn(label = "TRIMP", value = String.format(Locale.US, "%.1f", workout.trimp))
                                     }
                                 } else {
-                                    MetricColumn(label = "Max HR", value = "${workout.maxHeartRate} bpm")
                                     MetricColumn(label = "TRIMP", value = String.format(Locale.US, "%.1f", workout.trimp))
                                 }
                                 MetricColumn(label = "Calories", value = "${workout.caloriesBurned} kcal")
+                            }
+
+                            if (isExpanded) {
+                                Spacer(modifier = Modifier.height(14.dp))
+                                Text(
+                                    text = "Workout HR Zones (1–5)",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = StrainOrange
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                ZoneBarChart(zones = workout.zoneDistribution)
                             }
                         }
                     }

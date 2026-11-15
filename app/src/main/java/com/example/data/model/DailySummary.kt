@@ -45,7 +45,7 @@ data class DailySummary(
     val zone4Minutes: Int = 0,
     val zone5Minutes: Int = 0,
 
-    // Sleep breakdown
+    // Sleep breakdown & Sleep Architecture
     val totalSleepMinutes: Int,
     val sleepNeedMinutes: Int,
     val sleepEfficiencyPercent: Int,
@@ -54,6 +54,21 @@ data class DailySummary(
     val lightSleepMinutes: Int,
     val awakeMinutes: Int,
     val sleepDebtMinutes: Int,
+    val sleepStartTimeMillis: Long = 0L,
+    val sleepEndTimeMillis: Long = 0L,
+    val napSleepMinutes: Int = 0,
+    val napCount: Int = 0,
+    val sleepLatencyMinutes: Int = 0,
+    val wasoMinutes: Int = 0,
+    val fullInterruptionsCount: Int = 0,
+    val fullInterruptionsMinutes: Int = 0,
+    val briefWakeUpsCount: Int = 0,
+    val briefWakeUpsMinutes: Int = 0,
+    val lowestOvernightHr: Int = 0,
+    val avgSleepingHr: Int = 0,
+    val overnightHrDipPercent: Double = 0.0,
+    val sleepStagesJson: String = "",
+    val sleepHrCurveJson: String = "",
 
     // Calibration flag
     val isCalibrated: Boolean = true,

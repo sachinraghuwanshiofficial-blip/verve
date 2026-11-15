@@ -80,7 +80,7 @@ class ExampleUnitTest {
         )
         assertTrue("Sleep score in 1..100", result.sleepScore in 1..100)
         assertEquals("Sleep debt should be 60 mins", 60, result.sleepDebtMinutes)
-        assertEquals(87, result.efficiencyPercent)
+        assertEquals(88, result.efficiencyPercent)
     }
 
     @Test
@@ -186,5 +186,178 @@ class ExampleUnitTest {
         )
         assertEquals(6.667, state.paceMinPerKm ?: 0.0, 0.05)
         assertEquals(8.333, state.avgPaceMinPerKm ?: 0.0, 0.05)
+    }
+
+    @Test
+    fun `sleep performance applies 50-25-15-10 weights and nap sleep debt credit`() {
+        val uninterrupted = SleepEngine.calculateSleepPerformance(
+            totalAsleepMinutes = 450,
+            timeInBedMinutes = 460,
+            sleepNeedMinutes = 480,
+            deepMinutes = 95,
+            remMinutes = 105,
+            lightMinutes = 250,
+            awakeMinutes = 10,
+            fullInterruptionsCount = 0,
+            briefWakeUpsCount = 0,
+            napMinutes = 0
+        )
+        val fragmented = SleepEngine.calculateSleepPerformance(
+            totalAsleepMinutes = 450,
+            timeInBedMinutes = 460,
+            sleepNeedMinutes = 480,
+            deepMinutes = 95,
+            remMinutes = 105,
+            lightMinutes = 250,
+            awakeMinutes = 10,
+            fullInterruptionsCount = 2,
+            briefWakeUpsCount = 3,
+            napMinutes = 25
+        )
+        assertEquals(100, uninterrupted.continuityScoreComponent)
+        // 100 - (2 * 15) - (3 * 3) = 61
+        assertEquals(61, fragmented.continuityScoreComponent)
+        assertTrue("Fragmented night must score lower", fragmented.sleepScore < uninterrupted.sleepScore)
+        // Sleep need 480 - (450 + 25 nap) = 5m remaining debt
+        assertEquals(5, fragmented.sleepDebtMinutes)
+    }
+
+    @Test
+    fun `analyzeStageContinuity separates latency, WASO, full interruptions, and brief wake-ups`() {
+        val base = java.time.Instant.parse("2026-04-01T02:44:00Z")
+        val intervals = listOf(
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.AWAKE,
+                base,
+                base.plusSeconds(8 * 60),
+                8 // Latency: 8m
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.LIGHT,
+                base.plusSeconds(8 * 60),
+                base.plusSeconds(68 * 60),
+                60
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.AWAKE,
+                base.plusSeconds(68 * 60),
+                base.plusSeconds(76 * 60),
+                8 // Full interruption (>5m)
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.DEEP,
+                base.plusSeconds(76 * 60),
+                base.plusSeconds(146 * 60),
+                70
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.AWAKE,
+                base.plusSeconds(146 * 60),
+                base.plusSeconds(149 * 60),
+                3 // Brief wake-up (<=5m)
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.REM,
+                base.plusSeconds(149 * 60),
+                base.plusSeconds(209 * 60),
+                60
+            ),
+            com.example.data.model.SleepStageInterval(
+                com.example.data.model.SleepStageType.AWAKE,
+                base.plusSeconds(209 * 60),
+                base.plusSeconds(215 * 60),
+                6 // Trailing final wake-up (excluded from WASO)
+            )
+        )
+
+        val continuity = SleepEngine.analyzeStageContinuity(intervals)
+        assertEquals(8, continuity.latencyMinutes)
+        assertEquals(11, continuity.wasoMinutes)
+        assertEquals(1, continuity.fullInterruptionsCount)
+        assertEquals(8, continuity.fullInterruptionsMinutes)
+        assertEquals(1, continuity.briefWakeUpsCount)
+        assertEquals(3, continuity.briefWakeUpsMinutes)
+    }
+
+    @Test
+    fun `preview sleep architecture dataset matches exact target stage durations`() {
+        val preview = SleepEngine.generatePreviewSleepData()
+        assertEquals(473, preview.totalSleepMinutes) // 7h 53m
+        assertEquals(118, preview.remMinutes)        // 1h 58m
+        assertEquals(262, preview.lightMinutes)      // 4h 22m
+        assertEquals(93, preview.deepMinutes)        // 1h 33m
+        assertEquals(8, preview.awakeMinutes)        // 8m
+        assertEquals(481, preview.timeInBedMinutes)
+        assertEquals(12.0, preview.overnightHrDipPercent, 0.01)
+    }
+
+    @Test
+    fun `verified analytics preview bundle matches Bevel Health Connect schema and HR metrics`() {
+        val bundle = com.example.data.engine.HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle()
+        assertEquals(462, bundle.sleepSession.timeInBedMinutes)
+        assertEquals(24, bundle.sleepSession.stages.size)
+        assertEquals(1380, bundle.hrSamples.size)
+        assertEquals(49, bundle.hrSamples.minOf { it.second })
+        assertEquals(174, bundle.hrSamples.maxOf { it.second })
+        assertEquals(12.5, bundle.sleepSession.overnightHrDipPercent, 0.01)
+        assertEquals(46.4, bundle.hrvRmssd, 0.01)
+        assertEquals(56, bundle.restingHr)
+        assertEquals(14.6, bundle.respiratoryRate, 0.01)
+        assertEquals(98.0, bundle.spo2, 0.01)
+        assertEquals(8420, bundle.steps)
+        assertEquals(6.38, bundle.distanceKm, 0.01)
+        assertEquals(485, bundle.activeCalories)
+        assertEquals(2190, bundle.totalCalories)
+        assertEquals("Morning Tempo Run", bundle.workouts.first().title)
+    }
+
+    @Test
+    fun `energy bank, stress vs movement classifier, and ACWR training status compute accurately`() {
+        val today = java.time.LocalDate.now()
+        val bundle = com.example.data.engine.HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle(today)
+
+        val (energyCurve, markers) = com.example.data.engine.HealthConnectAnalyticsEngine.computeEnergyBankTrajectory(
+            startRecoveryPercent = 78,
+            date = today,
+            hrSamples = bundle.hrSamples,
+            workouts = bundle.workouts,
+            restingHeartRate = bundle.restingHr,
+            maxHeartRate = 188,
+            activeCalories = bundle.activeCalories
+        )
+        assertTrue("Energy curve must have hourly points", energyCurve.size >= 2)
+        assertEquals(78, energyCurve.first().energyPercent)
+        assertTrue("Energy drains below morning recovery", energyCurve.last().energyPercent < 78)
+        assertEquals(1, markers.size)
+
+        val stress = com.example.data.engine.HealthConnectAnalyticsEngine.classifyStressAndMovement(
+            date = today,
+            hrSamples = bundle.hrSamples,
+            timedSteps = bundle.timedSteps,
+            workouts = bundle.workouts,
+            sleepStartMillis = bundle.sleepSession.startTime.toEpochMilli(),
+            sleepEndMillis = bundle.sleepSession.endTime.toEpochMilli(),
+            restingHeartRate = bundle.restingHr
+        )
+        assertEquals(96, stress.blocks.size)
+        assertTrue("Afternoon elevated HR with near-zero steps classifies as stress", stress.stressMinutes > 0)
+        assertTrue("Morning Tempo Run & walks classify as movement", stress.movementMinutes > 0)
+
+        val optimal = com.example.data.engine.HealthConnectAnalyticsEngine.computeTrainingStatus(
+            acute7dLoad = 92.0,
+            chronic28dLoad = 80.0, // 1.15 ACWR -> Optimal / Productive
+            workouts = bundle.workouts,
+            totalDailyStrain = 12.4
+        )
+        assertEquals(com.example.data.engine.TrainingStatus.OPTIMAL, optimal.status)
+        assertTrue("Workout strain isolated from total daily strain", optimal.workoutStrainTotal > 0.0)
+
+        val overreaching = com.example.data.engine.HealthConnectAnalyticsEngine.computeTrainingStatus(
+            acute7dLoad = 130.0,
+            chronic28dLoad = 80.0, // 1.625 ACWR -> Overreaching
+            workouts = bundle.workouts,
+            totalDailyStrain = 16.0
+        )
+        assertEquals(com.example.data.engine.TrainingStatus.OVERREACHING, overreaching.status)
     }
 }

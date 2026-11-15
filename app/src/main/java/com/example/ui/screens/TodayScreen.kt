@@ -81,8 +81,13 @@ import androidx.health.connect.client.PermissionController
 import com.example.data.model.RecoveryState
 import com.example.ui.VerveViewModel
 import com.example.ui.components.ConcentricRingsIndicator
+import com.example.ui.components.EnergyBankChartCard
+import com.example.ui.components.HealthMonitorGridCard
 import com.example.ui.components.MetricCard
+import com.example.ui.components.OptionalHealthModulesCard
+import com.example.ui.components.StressMovementTimelineCard
 import com.example.ui.navigation.Screen
+import com.example.ui.theme.BevelCanvas
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
 import com.example.ui.theme.DarkSurfaceElevated
@@ -106,6 +111,7 @@ fun TodayScreen(
     val hasPermissions by viewModel.hasPermissions.collectAsState()
     val syncSummary by viewModel.syncSummary.collectAsState()
     val activeWorkout by viewModel.activeWorkoutState.collectAsState()
+    val analytics by viewModel.analyticsSnapshot.collectAsState()
 
     var showUnavailableDialog by remember { mutableStateOf(false) }
     var showManualEntryDialog by remember { mutableStateOf(false) }
@@ -141,6 +147,7 @@ fun TodayScreen(
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
+            .background(BevelCanvas)
             .testTag("today_screen"),
         contentPadding = PaddingValues(bottom = 90.dp)
     ) {
@@ -470,6 +477,34 @@ fun TodayScreen(
                     CircularProgressIndicator(color = RecoveryGreen)
                 }
             }
+        }
+
+        // 2b. Bevel Command Center: Real-Time Energy Bank, Health Monitor Radar & Stress Timeline
+        item {
+            Spacer(modifier = Modifier.height(14.dp))
+            EnergyBankChartCard(
+                points = analytics.energyTrajectory,
+                workoutMarkers = analytics.workoutMarkers,
+                currentEnergyPercent = analytics.currentEnergyPercent,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(14.dp))
+            HealthMonitorGridCard(
+                vitals = analytics.healthMonitorVitals,
+                onTileClick = { onNavigate(Screen.Recovery) },
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+        }
+
+        item {
+            Spacer(modifier = Modifier.height(14.dp))
+            StressMovementTimelineCard(
+                breakdown = analytics.stressBreakdown,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
         }
 
         // 3. AI Coach Morning Briefing Chip
@@ -921,6 +956,15 @@ fun TodayScreen(
                     }
                 }
             }
+        }
+
+        // 6. Future-Ready Optional Health Connect Sensors Adapter
+        item {
+            Spacer(modifier = Modifier.height(14.dp))
+            OptionalHealthModulesCard(
+                optional = analytics.optionalBiometrics,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
         }
     }
 

@@ -61,6 +61,8 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
 
     val activeWorkoutState: StateFlow<ActiveWorkoutState> = WorkoutTrackerController.state
 
+    val analyticsSnapshot: StateFlow<com.example.data.engine.VerveAnalyticsSnapshot> = repository.analyticsSnapshot
+
     private val _rawHealthReport = MutableStateFlow<HealthConnectRawReport?>(null)
     val rawHealthReport: StateFlow<HealthConnectRawReport?> = _rawHealthReport.asStateFlow()
 

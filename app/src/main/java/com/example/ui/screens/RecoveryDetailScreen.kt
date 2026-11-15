@@ -45,8 +45,10 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.RecoveryState
 import com.example.ui.VerveViewModel
 import com.example.ui.components.BaselineBandChart
+import com.example.ui.components.HealthMonitorGridCard
 import com.example.ui.components.SingleRingGauge
 import com.example.ui.navigation.Screen
+import com.example.ui.theme.BevelCanvas
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
 import com.example.ui.theme.DarkSurfaceElevated
@@ -64,10 +66,12 @@ fun RecoveryDetailScreen(
     modifier: Modifier = Modifier
 ) {
     val todaySummary by viewModel.todaySummary.collectAsState()
+    val analytics by viewModel.analyticsSnapshot.collectAsState()
 
     LazyColumn(
         modifier = modifier
             .fillMaxSize()
+            .background(BevelCanvas)
             .testTag("recovery_detail_screen"),
         contentPadding = PaddingValues(bottom = 90.dp)
     ) {
@@ -189,6 +193,15 @@ fun RecoveryDetailScreen(
                         lowerIsBetter = true
                     )
                 }
+            }
+
+            // 4-Vital Health Monitor Radar (HRV, RHR, Resp Rate, SpO2 + 7d sparklines)
+            item {
+                Spacer(modifier = Modifier.height(14.dp))
+                HealthMonitorGridCard(
+                    vitals = analytics.healthMonitorVitals,
+                    modifier = Modifier.padding(horizontal = 16.dp)
+                )
             }
 
             // Physiological Science Explanation

@@ -7,16 +7,22 @@ import android.provider.Settings
 import androidx.health.connect.client.HealthConnectClient
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
+import androidx.health.connect.client.records.BodyFatRecord
 import androidx.health.connect.client.records.DistanceRecord
 import androidx.health.connect.client.records.ExerciseSessionRecord
 import androidx.health.connect.client.records.HeartRateRecord
 import androidx.health.connect.client.records.HeartRateVariabilityRmssdRecord
+import androidx.health.connect.client.records.HydrationRecord
+import androidx.health.connect.client.records.NutritionRecord
 import androidx.health.connect.client.records.OxygenSaturationRecord
 import androidx.health.connect.client.records.RespiratoryRateRecord
 import androidx.health.connect.client.records.RestingHeartRateRecord
+import androidx.health.connect.client.records.SkinTemperatureRecord
 import androidx.health.connect.client.records.SleepSessionRecord
 import androidx.health.connect.client.records.StepsRecord
 import androidx.health.connect.client.records.TotalCaloriesBurnedRecord
+import androidx.health.connect.client.records.Vo2MaxRecord
+import androidx.health.connect.client.records.WeightRecord
 import androidx.health.connect.client.records.metadata.Device
 import androidx.health.connect.client.records.metadata.Metadata
 import androidx.health.connect.client.request.AggregateRequest
@@ -24,6 +30,8 @@ import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.health.connect.client.units.Energy
 import androidx.health.connect.client.units.Length
+import com.example.data.engine.OptionalBiometricsSnapshot
+import com.example.data.model.SleepHeartRatePoint
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Duration
@@ -160,6 +168,54 @@ class HealthConnectManager(private val context: Context) {
                 weightedSamples.add(Pair(rawSamples[i].second, durationSec))
             }
             weightedSamples
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Reads HeartRateRecord within [startTime, endTime] and bins samples into ~10-minute buckets
+     * for aligned hypnogram + sleeping HR visualization and overnight HR dip calculations.
+     */
+    suspend fun readSleepHeartRateCurve(startTime: Instant, endTime: Instant): List<SleepHeartRatePoint> {
+        val client = getClient() ?: return emptyList()
+        if (startTime.isAfter(endTime)) return emptyList()
+        return try {
+            val rawSamples = mutableListOf<Pair<Instant, Int>>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = HeartRateRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        pageToken = pageToken
+                    )
+                )
+                for (record in response.records) {
+                    for (sample in record.samples) {
+                        val bpm = sample.beatsPerMinute.toInt()
+                        if (bpm in 30..180) {
+                            rawSamples.add(Pair(sample.time, bpm))
+                        }
+                    }
+                }
+                pageToken = response.pageToken
+                pages++
+            } while (pageToken != null && pages < 10)
+
+            if (rawSamples.isEmpty()) return emptyList()
+            rawSamples.sortBy { it.first }
+
+            // Bin into 10-minute intervals for smooth sparkline aligned across [startTime, endTime]
+            val bucketMillis = 10 * 60 * 1000L
+            val grouped = rawSamples.groupBy { (it.first.toEpochMilli() / bucketMillis) * bucketMillis }
+            grouped.entries
+                .sortedBy { it.key }
+                .map { (bucketTs, points) ->
+                    val avgBpm = points.map { it.second }.average().toInt()
+                    SleepHeartRatePoint(timestampMillis = bucketTs, bpm = avgBpm)
+                }
         } catch (e: Throwable) {
             emptyList()
         }
@@ -418,6 +474,147 @@ class HealthConnectManager(private val context: Context) {
         } catch (e: Throwable) {
             null
         }
+    }
+
+    /**
+     * Reads raw timestamped HeartRateRecord samples {time, beatsPerMinute} for Energy Bank &
+     * 15-minute daytime stress/movement classification.
+     */
+    suspend fun readTimestampedHeartRateSamples(startTime: Instant, endTime: Instant): List<Pair<Instant, Int>> {
+        val client = getClient() ?: return emptyList()
+        if (startTime.isAfter(endTime)) return emptyList()
+        return try {
+            val rawSamples = mutableListOf<Pair<Instant, Int>>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = HeartRateRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        pageToken = pageToken
+                    )
+                )
+                for (record in response.records) {
+                    for (sample in record.samples) {
+                        val bpm = sample.beatsPerMinute.toInt()
+                        if (bpm in 30..220) {
+                            rawSamples.add(Pair(sample.time, bpm))
+                        }
+                    }
+                }
+                pageToken = response.pageToken
+                pages++
+            } while (pageToken != null && pages < 12)
+            rawSamples.sortedBy { it.first }
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Reads step intervals {startTime, endTime, count} to cross-reference movement vs stress blocks.
+     */
+    suspend fun readTimedSteps(startTime: Instant, endTime: Instant): List<Triple<Instant, Instant, Long>> {
+        val client = getClient() ?: return emptyList()
+        if (startTime.isAfter(endTime)) return emptyList()
+        return try {
+            val intervals = mutableListOf<Triple<Instant, Instant, Long>>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = StepsRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        pageToken = pageToken
+                    )
+                )
+                for (rec in response.records) {
+                    if (rec.count > 0) {
+                        intervals.add(Triple(rec.startTime, rec.endTime, rec.count))
+                    }
+                }
+                pageToken = response.pageToken
+                pages++
+            } while (pageToken != null && pages < 10)
+            intervals
+        } catch (e: Throwable) {
+            emptyList()
+        }
+    }
+
+    /**
+     * Future-ready optional permissions adapter: safely queries Vo2MaxRecord, SkinTemperatureRecord,
+     * WeightRecord, BodyFatRecord, HydrationRecord, and NutritionRecord only when granted,
+     * degrading gracefully without crashing on unsupported devices or ungranted permissions.
+     */
+    suspend fun readOptionalBiometrics(startTime: Instant, endTime: Instant): OptionalBiometricsSnapshot {
+        val client = getClient() ?: return OptionalBiometricsSnapshot()
+        if (startTime.isAfter(endTime)) return OptionalBiometricsSnapshot()
+
+        val grantedSuffixes = getGrantedPermissions().map { it.substringAfterLast('.') }.toSet()
+        val grantedModules = mutableListOf<String>()
+        val lookback30d = startTime.minus(30, ChronoUnit.DAYS)
+
+        val vo2Max = if ("READ_VO2_MAX" in grantedSuffixes) {
+            grantedModules.add("VO2 Max")
+            runCatching {
+                client.readRecords(ReadRecordsRequest(Vo2MaxRecord::class, TimeRangeFilter.between(lookback30d, endTime)))
+                    .records.lastOrNull()?.vo2MillilitersPerMinuteKilogram
+            }.getOrNull()
+        } else null
+
+        val skinTempDelta = if ("READ_SKIN_TEMPERATURE" in grantedSuffixes) {
+            grantedModules.add("Skin Temp")
+            runCatching {
+                val rec = client.readRecords(ReadRecordsRequest(SkinTemperatureRecord::class, TimeRangeFilter.between(startTime.minus(24, ChronoUnit.HOURS), endTime)))
+                    .records.lastOrNull()
+                rec?.deltas?.map { it.delta.inCelsius }?.takeIf { it.isNotEmpty() }?.average()
+            }.getOrNull()
+        } else null
+
+        val weightKg = if ("READ_WEIGHT" in grantedSuffixes) {
+            grantedModules.add("Weight")
+            runCatching {
+                client.readRecords(ReadRecordsRequest(WeightRecord::class, TimeRangeFilter.between(lookback30d, endTime)))
+                    .records.lastOrNull()?.weight?.inKilograms
+            }.getOrNull()
+        } else null
+
+        val bodyFatPct = if ("READ_BODY_FAT" in grantedSuffixes) {
+            grantedModules.add("Body Fat")
+            runCatching {
+                client.readRecords(ReadRecordsRequest(BodyFatRecord::class, TimeRangeFilter.between(lookback30d, endTime)))
+                    .records.lastOrNull()?.percentage?.value
+            }.getOrNull()
+        } else null
+
+        val hydrationLiters = if ("READ_HYDRATION" in grantedSuffixes) {
+            grantedModules.add("Hydration")
+            runCatching {
+                client.readRecords(ReadRecordsRequest(HydrationRecord::class, TimeRangeFilter.between(startTime, endTime)))
+                    .records.sumOf { it.volume.inLiters }
+            }.getOrNull()?.takeIf { it > 0.0 }
+        } else null
+
+        val nutritionCals = if ("READ_NUTRITION" in grantedSuffixes) {
+            grantedModules.add("Nutrition")
+            runCatching {
+                client.readRecords(ReadRecordsRequest(NutritionRecord::class, TimeRangeFilter.between(startTime, endTime)))
+                    .records.sumOf { it.energy?.inKilocalories ?: 0.0 }
+            }.getOrNull()?.takeIf { it > 0.0 }
+        } else null
+
+        return OptionalBiometricsSnapshot(
+            vo2MaxMlKgMin = vo2Max,
+            skinTempDeltaC = skinTempDelta,
+            weightKg = weightKg,
+            bodyFatPercent = bodyFatPct,
+            hydrationLiters = hydrationLiters,
+            nutritionCalories = nutritionCals,
+            grantedModules = grantedModules
+        )
     }
 
     suspend fun writeWorkoutSession(
