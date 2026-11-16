@@ -16,11 +16,19 @@ import com.example.data.local.DailySummaryEntity
 import com.example.data.local.VerveDatabase
 import com.example.data.local.WorkoutEntity
 import com.example.data.model.AiChatMessage
+import com.example.data.model.BiologicalSex
 import com.example.data.model.DailySummary
+import com.example.data.model.DashboardTileId
+import com.example.data.model.DashboardViewDensity
 import com.example.data.model.HeartRateZoneDistribution
+import com.example.data.model.KilometerSplit
 import com.example.data.model.MessageSender
+import com.example.data.model.PostWorkoutSummaryData
+import com.example.data.model.PrimaryGoal
 import com.example.data.model.SleepTimelineSerializer
+import com.example.data.model.TodayDashboardConfig
 import com.example.data.model.UserProfile
+import com.example.data.model.WorkoutHistoricalComparison
 import com.example.data.model.WorkoutSession
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -46,7 +54,67 @@ class HealthRepository(
     private val workoutDao = database.workoutDao()
     private val chatMessageDao = database.chatMessageDao()
 
-    var userProfile: UserProfile = UserProfile()
+    private val prefs = context.getSharedPreferences("verve_user_prefs", Context.MODE_PRIVATE)
+
+    var userProfile: UserProfile = loadUserProfile()
+        set(value) {
+            field = value
+            saveUserProfile(value)
+        }
+
+    private fun loadUserProfile(): UserProfile {
+        val sexStr = prefs.getString("biological_sex", BiologicalSex.MALE.name) ?: BiologicalSex.MALE.name
+        val goalStr = prefs.getString("primary_goal", PrimaryGoal.DAILY_WELLNESS.name) ?: PrimaryGoal.DAILY_WELLNESS.name
+        val sex = runCatching { BiologicalSex.valueOf(sexStr) }.getOrDefault(BiologicalSex.MALE)
+        val goal = runCatching { PrimaryGoal.valueOf(goalStr) }.getOrDefault(PrimaryGoal.DAILY_WELLNESS)
+        val hasOnboarded = prefs.getBoolean("has_completed_onboarding", false)
+        return UserProfile(
+            age = prefs.getInt("age", 29).coerceIn(13, 100),
+            biologicalSex = sex,
+            weightKg = prefs.getFloat("weight_kg", 72.0f).toDouble().coerceIn(30.0, 250.0),
+            heightCm = prefs.getFloat("height_cm", 178.0f).toDouble().coerceIn(100.0, 240.0),
+            primaryGoal = goal,
+            targetSleepNeedMinutes = prefs.getInt("sleep_need_mins", (goal.recommendedSleepHours * 60).toInt()),
+            hasCompletedOnboarding = hasOnboarded,
+            preferImperialHeight = prefs.getBoolean("prefer_imperial_height", false),
+            preferImperialWeight = prefs.getBoolean("prefer_imperial_weight", false),
+            aiDataSharingConsent = prefs.getBoolean("ai_data_sharing_consent", true)
+        )
+    }
+
+    private fun saveUserProfile(profile: UserProfile) {
+        prefs.edit()
+            .putInt("age", profile.safeAge)
+            .putString("biological_sex", profile.biologicalSex.name)
+            .putFloat("weight_kg", profile.weightKg.toFloat())
+            .putFloat("height_cm", profile.heightCm.toFloat())
+            .putString("primary_goal", profile.primaryGoal.name)
+            .putInt("sleep_need_mins", profile.referenceNorms.sleepNeedMinutes)
+            .putBoolean("has_completed_onboarding", profile.hasCompletedOnboarding)
+            .putBoolean("prefer_imperial_height", profile.preferImperialHeight)
+            .putBoolean("prefer_imperial_weight", profile.preferImperialWeight)
+            .putBoolean("ai_data_sharing_consent", profile.aiDataSharingConsent)
+            .apply()
+    }
+
+    fun loadDashboardConfig(): TodayDashboardConfig {
+        val rawTiles = prefs.getString("today_dashboard_tiles", null)
+        val densityName = prefs.getString("today_dashboard_density", DashboardViewDensity.STANDARD.name)
+        val density = runCatching {
+            DashboardViewDensity.valueOf(densityName ?: DashboardViewDensity.STANDARD.name)
+        }.getOrDefault(DashboardViewDensity.STANDARD)
+        return TodayDashboardConfig(
+            activeTiles = TodayDashboardConfig.decodeTileKeys(rawTiles),
+            viewDensity = density
+        )
+    }
+
+    fun saveDashboardConfig(config: TodayDashboardConfig) {
+        prefs.edit()
+            .putString("today_dashboard_tiles", TodayDashboardConfig.encodeTileKeys(config.activeTiles))
+            .putString("today_dashboard_density", config.viewDensity.name)
+            .apply()
+    }
 
     private val _analyticsSnapshot = MutableStateFlow(buildStarterAnalytics(LocalDate.now()))
     val analyticsSnapshot: StateFlow<VerveAnalyticsSnapshot> = _analyticsSnapshot.asStateFlow()
@@ -57,7 +125,7 @@ class HealthRepository(
     }
 
     private fun buildStarterAnalytics(date: LocalDate): VerveAnalyticsSnapshot {
-        val preview = HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle(date)
+        val preview = HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle(date, userProfile.estimatedMaxHeartRate)
         val starterSummaries = (6 downTo 0).map { offset ->
             generateStarterDay(date.minusDays(offset.toLong()), offset, userProfile)
         }
@@ -89,7 +157,7 @@ class HealthRepository(
         )
         val sleepConsistency = HealthConnectAnalyticsEngine.computeSleepConsistency(
             summaries7d = starterSummaries,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes
         )
         val cardioAcwr = HealthConnectAnalyticsEngine.computeTrainingStatus(
             acute7dLoad = todayStarter.acuteCardioLoad,
@@ -106,7 +174,8 @@ class HealthRepository(
             stressBreakdown = stressBreakdown,
             sleepConsistency = sleepConsistency,
             cardioAcwr = cardioAcwr,
-            isSampleSeeded = true
+            isSampleSeeded = true,
+            todayHrSamples = preview.hrSamples
         )
     }
 
@@ -236,7 +305,8 @@ class HealthRepository(
         val liveTotalCals = healthConnectManager.readTotalCalories(startOfDay, endOfDay)
         val liveSleepRecords = healthConnectManager.readSleepSessions(sleepWindowStart, endOfDay)
         val liveWorkouts = healthConnectManager.readWorkouts(startOfDay, endOfDay)
-        val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay)
+        val workoutWindows = liveWorkouts.map { it.startTime to it.endTime }
+        val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay, workoutWindows)
         val timestampedHrSamples = healthConnectManager.readTimestampedHeartRateSamples(startOfDay, endOfDay)
         val timedSteps = healthConnectManager.readTimedSteps(startOfDay, endOfDay)
         val optionalBiometrics = healthConnectManager.readOptionalBiometrics(startOfDay, endOfDay)
@@ -331,7 +401,11 @@ class HealthRepository(
                 ?: session.notes?.takeIf { it.isNotBlank() }
                 ?: mapExerciseTypeLabel(session.exerciseType)
 
-            val workoutHrSamples = healthConnectManager.readHeartRateSamples(session.startTime, session.endTime)
+            val workoutHrSamples = healthConnectManager.readHeartRateSamples(
+                session.startTime,
+                session.endTime,
+                listOf(session.startTime to session.endTime)
+            )
             val workoutCals = healthConnectManager.readActiveCalories(session.startTime, session.endTime)
             val workoutDistKm = healthConnectManager.readDistanceKm(session.startTime, session.endTime)
             val workoutStrainResult = StrainEngine.calculateStrain(
@@ -373,7 +447,7 @@ class HealthRepository(
         val sleepResult = SleepEngine.calculateSleepPerformance(
             totalAsleepMinutes = totalSleepMinutes,
             timeInBedMinutes = timeInBedMinutes,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             deepMinutes = deepMinutes,
             remMinutes = remMinutes,
             lightMinutes = lightMinutes,
@@ -393,7 +467,7 @@ class HealthRepository(
             todayRhr = rhr,
             historicalRhrList = pastRhr,
             todaySleepMinutes = totalSleepMinutes + parsedSleep.napMinutes,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             todayRespiratoryRate = rr
         )
 
@@ -452,7 +526,7 @@ class HealthRepository(
             zone4Minutes = strainResult.zoneDistribution.zone4Minutes,
             zone5Minutes = strainResult.zoneDistribution.zone5Minutes,
             totalSleepMinutes = totalSleepMinutes,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             sleepEfficiencyPercent = sleepResult.efficiencyPercent,
             deepSleepMinutes = deepMinutes,
             remSleepMinutes = remMinutes,
@@ -511,7 +585,7 @@ class HealthRepository(
         )
         val sleepConsistency = HealthConnectAnalyticsEngine.computeSleepConsistency(
             summaries7d = recent7Summaries,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes
         )
         val cardioAcwr = HealthConnectAnalyticsEngine.computeTrainingStatus(
             acute7dLoad = acuteLoad,
@@ -529,7 +603,8 @@ class HealthRepository(
             sleepConsistency = sleepConsistency,
             cardioAcwr = cardioAcwr,
             optionalBiometrics = optionalBiometrics,
-            isSampleSeeded = !hasAnyRealData
+            isSampleSeeded = !hasAnyRealData,
+            todayHrSamples = timestampedHrSamples
         )
 
         val distFormatted = String.format(java.util.Locale.US, "%.2f", summary.distanceKm)
@@ -577,45 +652,26 @@ class HealthRepository(
                 val activeCals = healthConnectManager.readActiveCalories(dayStart, dayEnd)
                 val totalCals = healthConnectManager.readTotalCalories(dayStart, dayEnd)
                 val sleepSessions = healthConnectManager.readSleepSessions(sleepStart, dayEnd)
-                    .filter { it.endTime.isAfter(dayStart.minus(4, ChronoUnit.HOURS)) }
-                val hrSamples = healthConnectManager.readHeartRateSamples(dayStart, dayEnd)
+                    .filter { it.endTime.isAfter(dayStart.minus(4, ChronoUnit.HOURS)) && !it.endTime.isAfter(dayEnd.plus(6, ChronoUnit.HOURS)) }
+                val dayWorkouts = healthConnectManager.readWorkouts(dayStart, dayEnd)
+                val dayWorkoutWindows = dayWorkouts.map { it.startTime to it.endTime }
+                val hrSamples = healthConnectManager.readHeartRateSamples(dayStart, dayEnd, dayWorkoutWindows)
 
                 val hasDayData = steps > 0 || distKm > 0.0 || liveHrv != null || liveRhr != null || activeCals > 0.0 || sleepSessions.isNotEmpty() || hrSamples.isNotEmpty()
                 if (hasDayData) {
-                    var sleepMins = 0
-                    var deep = 0
-                    var rem = 0
-                    var light = 0
-                    var awake = 0
-
-                    for (session in sleepSessions) {
-                        val dur = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(0)
-                        if (session.stages.isNotEmpty()) {
-                            for (stage in session.stages) {
-                                val stDur = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt().coerceAtLeast(0)
-                                when (stage.stage) {
-                                    SleepSessionRecord.STAGE_TYPE_DEEP -> deep += stDur
-                                    SleepSessionRecord.STAGE_TYPE_REM -> rem += stDur
-                                    SleepSessionRecord.STAGE_TYPE_AWAKE,
-                                    SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> awake += stDur
-                                    else -> light += stDur
-                                }
-                            }
-                            sleepMins += (deep + rem + light).takeIf { it > 0 } ?: dur
-                        } else {
-                            sleepMins += dur
-                            val d = (dur * 0.20).toInt()
-                            val r = (dur * 0.22).toInt()
-                            val a = (dur * 0.08).toInt()
-                            deep += d
-                            rem += r
-                            awake += a
-                            light += (dur - d - r - a).coerceAtLeast(0)
-                        }
-                    }
-
-                    val hr = liveHrv ?: 52.0
                     val resting = liveRhr ?: 58
+                    val hr = liveHrv ?: 52.0
+                    val parsedSleep = SleepEngine.parseSleepSessions(
+                        sessions = sleepSessions,
+                        daytimeRhr = resting
+                    )
+                    val mainSleep = parsedSleep.mainSession
+                    val sleepMins = mainSleep?.totalSleepMinutes ?: 0
+                    val deep = mainSleep?.deepMinutes ?: 0
+                    val rem = mainSleep?.remMinutes ?: 0
+                    val light = mainSleep?.lightMinutes ?: 0
+                    val awake = mainSleep?.awakeMinutes ?: 0
+                    val timeInBed = mainSleep?.timeInBedMinutes ?: (sleepMins + awake)
 
                     val strain = StrainEngine.calculateStrain(
                         heartRateSamples = hrSamples,
@@ -628,12 +684,15 @@ class HealthRepository(
 
                     val sleepPerf = SleepEngine.calculateSleepPerformance(
                         totalAsleepMinutes = sleepMins,
-                        timeInBedMinutes = sleepMins + awake,
-                        sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+                        timeInBedMinutes = timeInBed,
+                        sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
                         deepMinutes = deep,
                         remMinutes = rem,
                         lightMinutes = light,
-                        awakeMinutes = awake
+                        awakeMinutes = awake,
+                        fullInterruptionsCount = mainSleep?.continuity?.fullInterruptionsCount ?: 0,
+                        briefWakeUpsCount = mainSleep?.continuity?.briefWakeUpsCount ?: 0,
+                        napMinutes = parsedSleep.napMinutes
                     )
 
                     val recovery = RecoveryEngine.calculateRecovery(
@@ -641,8 +700,8 @@ class HealthRepository(
                         historicalRmssdList = listOf(50.0, 52.0, 54.0),
                         todayRhr = resting,
                         historicalRhrList = listOf(58, 57, 59),
-                        todaySleepMinutes = sleepMins,
-                        sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+                        todaySleepMinutes = sleepMins + parsedSleep.napMinutes,
+                        sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
                         todayRespiratoryRate = 14.5
                     )
 
@@ -680,13 +739,23 @@ class HealthRepository(
                         zone4Minutes = strain.zoneDistribution.zone4Minutes,
                         zone5Minutes = strain.zoneDistribution.zone5Minutes,
                         totalSleepMinutes = sleepMins,
-                        sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+                        sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
                         sleepEfficiencyPercent = sleepPerf.efficiencyPercent,
                         deepSleepMinutes = deep,
                         remSleepMinutes = rem,
                         lightSleepMinutes = light,
                         awakeMinutes = awake,
                         sleepDebtMinutes = sleepPerf.sleepDebtMinutes,
+                        sleepStartTimeMillis = mainSleep?.startTime?.toEpochMilli() ?: 0L,
+                        sleepEndTimeMillis = mainSleep?.endTime?.toEpochMilli() ?: 0L,
+                        napSleepMinutes = parsedSleep.napMinutes,
+                        napCount = parsedSleep.napCount,
+                        sleepLatencyMinutes = mainSleep?.continuity?.latencyMinutes ?: 0,
+                        wasoMinutes = mainSleep?.continuity?.wasoMinutes ?: 0,
+                        fullInterruptionsCount = mainSleep?.continuity?.fullInterruptionsCount ?: 0,
+                        fullInterruptionsMinutes = mainSleep?.continuity?.fullInterruptionsMinutes ?: 0,
+                        briefWakeUpsCount = mainSleep?.continuity?.briefWakeUpsCount ?: 0,
+                        briefWakeUpsMinutes = mainSleep?.continuity?.briefWakeUpsMinutes ?: 0,
                         isCalibrated = true,
                         calibrationDaysCount = 28,
                         isLiveHealthConnect = true,
@@ -704,6 +773,16 @@ class HealthRepository(
         healthConnectManager.inspectAllHealthConnectData()
     }
 
+    suspend fun pollLatestHeartRateBpm(): Int? = withContext(Dispatchers.IO) {
+        try {
+            val now = Instant.now()
+            val samples = healthConnectManager.readTimestampedHeartRateSamples(now.minusSeconds(120), now)
+            samples.lastOrNull()?.second
+        } catch (e: Exception) {
+            null
+        }
+    }
+
     suspend fun saveTrackedActivity(
         title: String,
         exerciseTypeLabel: String,
@@ -713,7 +792,12 @@ class HealthRepository(
         durationSeconds: Long,
         distanceKm: Double,
         activeCalories: Int,
-        avgSpeedMps: Double
+        avgSpeedMps: Double,
+        elevationGainMeters: Double = 0.0,
+        splits: List<KilometerSplit> = emptyList(),
+        recordedZoneDistribution: HeartRateZoneDistribution? = null,
+        recordedAvgHr: Int? = null,
+        recordedTrimp: Double? = null
     ): Pair<WorkoutSession, Boolean> = withContext(Dispatchers.IO) {
         val today = LocalDate.now()
         val durationMins = (durationSeconds / 60.0).toInt().coerceAtLeast(1)
@@ -729,11 +813,15 @@ class HealthRepository(
             "strength training" -> 0.56
             else -> 0.45 // walking
         }
-        val estimatedAvgHr = (rhr + (maxHr - rhr) * intensityFrac).toInt().coerceIn(85, maxHr)
-        val estimatedMaxHr = (estimatedAvgHr + 18).coerceAtMost(maxHr)
+        val estimatedAvgHr = recordedAvgHr?.takeIf { it in 55..maxHr }
+            ?: (rhr + (maxHr - rhr) * intensityFrac).toInt().coerceIn(85, maxHr)
+        val estimatedMaxHr = maxOf(
+            (estimatedAvgHr + 18).coerceAtMost(maxHr),
+            splits.maxOfOrNull { it.avgHeartRate + 8 }?.coerceAtMost(maxHr) ?: 0
+        )
 
         val syntheticHrSamples = listOf(Pair(estimatedAvgHr, durationSeconds.toInt().coerceAtLeast(60)))
-        val workoutStrain = StrainEngine.calculateStrain(
+        val computedStrain = StrainEngine.calculateStrain(
             heartRateSamples = syntheticHrSamples,
             restingHeartRate = rhr,
             maxHeartRate = maxHr,
@@ -741,8 +829,19 @@ class HealthRepository(
             activeCalories = activeCalories.toDouble(),
             steps = if (exerciseTypeLabel == "Running" || exerciseTypeLabel == "Walking") (distanceKm * 1300).toInt() else 0
         )
+        val hasRecordedZones = recordedZoneDistribution != null && (
+            recordedZoneDistribution.zone1Minutes +
+                recordedZoneDistribution.zone2Minutes +
+                recordedZoneDistribution.zone3Minutes +
+                recordedZoneDistribution.zone4Minutes +
+                recordedZoneDistribution.zone5Minutes > 0
+            )
+        val finalZones = if (hasRecordedZones) recordedZoneDistribution!! else computedStrain.zoneDistribution
+        val finalTrimp = maxOf(computedStrain.totalTrimp, recordedTrimp ?: 0.0)
+        val finalStrain = kotlin.math.round((21.0 * (1.0 - kotlin.math.exp(-finalTrimp / 90.0))) * 10.0) / 10.0
 
         val roundedDist = kotlin.math.round(distanceKm * 100.0) / 100.0
+        val roundedElev = kotlin.math.round(elevationGainMeters * 10.0) / 10.0
         val avgPace = if (roundedDist > 0.05) (durationSeconds / 60.0) / roundedDist else null
         val workoutId = "verve_${startTime.toEpochMilli()}"
 
@@ -758,14 +857,16 @@ class HealthRepository(
             caloriesBurned = activeCalories,
             distanceKm = roundedDist,
             avgPaceMinPerKm = avgPace,
-            strainScore = workoutStrain.strainScore,
-            trimp = workoutStrain.totalTrimp,
-            zoneDistribution = workoutStrain.zoneDistribution
+            strainScore = finalStrain.coerceIn(0.0, 21.0),
+            trimp = kotlin.math.round(finalTrimp * 10.0) / 10.0,
+            zoneDistribution = finalZones,
+            elevationGainMeters = roundedElev,
+            splits = splits
         )
 
         workoutDao.insertWorkouts(listOf(WorkoutEntity.fromDomain(workout, today)))
 
-        val newCardioLoad = kotlin.math.round((existingToday.cardioLoad + workoutStrain.totalTrimp) * 10.0) / 10.0
+        val newCardioLoad = kotlin.math.round((existingToday.cardioLoad + finalTrimp) * 10.0) / 10.0
         val newTotalStrain = kotlin.math.round((21.0 * (1.0 - kotlin.math.exp(-newCardioLoad / 90.0))) * 10.0) / 10.0
         val estimatedNewSteps = if (exerciseTypeLabel == "Running" || exerciseTypeLabel == "Walking") {
             existingToday.steps + (roundedDist * 1320).toInt()
@@ -793,12 +894,12 @@ class HealthRepository(
             chronicCardioLoad = chronicLoad,
             targetCardioLoadMin = targetRange.first,
             targetCardioLoadMax = targetRange.second,
-            zoneRestMinutes = existingToday.zoneRestMinutes + workoutStrain.zoneDistribution.restMinutes,
-            zone1Minutes = existingToday.zone1Minutes + workoutStrain.zoneDistribution.zone1Minutes,
-            zone2Minutes = existingToday.zone2Minutes + workoutStrain.zoneDistribution.zone2Minutes,
-            zone3Minutes = existingToday.zone3Minutes + workoutStrain.zoneDistribution.zone3Minutes,
-            zone4Minutes = existingToday.zone4Minutes + workoutStrain.zoneDistribution.zone4Minutes,
-            zone5Minutes = existingToday.zone5Minutes + workoutStrain.zoneDistribution.zone5Minutes,
+            zoneRestMinutes = existingToday.zoneRestMinutes + finalZones.restMinutes,
+            zone1Minutes = existingToday.zone1Minutes + finalZones.zone1Minutes,
+            zone2Minutes = existingToday.zone2Minutes + finalZones.zone2Minutes,
+            zone3Minutes = existingToday.zone3Minutes + finalZones.zone3Minutes,
+            zone4Minutes = existingToday.zone4Minutes + finalZones.zone4Minutes,
+            zone5Minutes = existingToday.zone5Minutes + finalZones.zone5Minutes,
             strainScore = newTotalStrain.coerceIn(0.0, 21.0),
             isLiveHealthConnect = true
         )
@@ -815,6 +916,150 @@ class HealthRepository(
         )
 
         Pair(workout, syncedToHealthConnect)
+    }
+
+    suspend fun loadWorkoutSummaryById(workoutId: String): PostWorkoutSummaryData? = withContext(Dispatchers.IO) {
+        val entity = workoutDao.getWorkoutByIdSync(workoutId) ?: return@withContext null
+        val workout = entity.toDomain()
+        val durationSec = ChronoUnit.SECONDS.between(workout.startTime, workout.endTime)
+            .coerceAtLeast((workout.durationMinutes * 60).toLong())
+        buildPostWorkoutSummary(
+            workout = workout,
+            durationSeconds = durationSec,
+            syncedToHealthConnect = workout.id.startsWith("hc_")
+        )
+    }
+
+    suspend fun buildPostWorkoutSummary(
+        workout: WorkoutSession,
+        durationSeconds: Long,
+        syncedToHealthConnect: Boolean
+    ): PostWorkoutSummaryData = withContext(Dispatchers.IO) {
+        val cutoff30d = Instant.now().minus(30, ChronoUnit.DAYS)
+        val localPeers = workoutDao.getRecentWorkoutsSync(80)
+            .map { it.toDomain() }
+            .filter {
+                it.id != workout.id &&
+                    !it.startTime.isBefore(cutoff30d) &&
+                    it.exerciseType.equals(workout.exerciseType, ignoreCase = true)
+            }
+            .toMutableList()
+
+        // Also enrich from Health Connect 30-day ExerciseSessionRecord history if available
+        try {
+            val hcRecords = healthConnectManager.readWorkouts(cutoff30d, Instant.now())
+            for (rec in hcRecords) {
+                val label = mapExerciseTypeLabel(rec.exerciseType)
+                if (!label.equals(workout.exerciseType, ignoreCase = true)) continue
+                val alreadyKnown = localPeers.any {
+                    kotlin.math.abs(ChronoUnit.SECONDS.between(it.startTime, rec.startTime)) < 120
+                } || kotlin.math.abs(ChronoUnit.SECONDS.between(workout.startTime, rec.startTime)) < 120
+                if (!alreadyKnown) {
+                    val durMin = ChronoUnit.MINUTES.between(rec.startTime, rec.endTime).toInt().coerceAtLeast(1)
+                    val distKm = healthConnectManager.readDistanceKm(rec.startTime, rec.endTime)
+                    val pace = if (distKm > 0.05) durMin / distKm else null
+                    val hrPts = healthConnectManager.readHeartRateSamples(rec.startTime, rec.endTime, listOf(rec.startTime to rec.endTime))
+                    val avgHr = if (hrPts.isNotEmpty()) hrPts.map { it.first }.average().toInt() else 0
+                    localPeers.add(
+                        WorkoutSession(
+                            id = "hc_hist_${rec.startTime.toEpochMilli()}",
+                            title = rec.title ?: label,
+                            exerciseType = label,
+                            startTime = rec.startTime,
+                            endTime = rec.endTime,
+                            durationMinutes = durMin,
+                            avgHeartRate = avgHr,
+                            maxHeartRate = avgHr + 15,
+                            caloriesBurned = 0,
+                            distanceKm = distKm,
+                            avgPaceMinPerKm = pace,
+                            strainScore = 0.0,
+                            trimp = 0.0,
+                            zoneDistribution = HeartRateZoneDistribution(0, 0, 0, 0, 0, 0)
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            // Fall back cleanly to local DB 30-day history when HC permissions are absent
+        }
+
+        val comparison = computeHistoricalComparison(workout, localPeers)
+        val fastestSplitIdx = workout.splits.minByOrNull { it.paceMinPerKm }?.splitIndex
+
+        PostWorkoutSummaryData(
+            workout = workout,
+            durationSeconds = durationSeconds,
+            syncedToHealthConnect = syncedToHealthConnect,
+            hrZoneBounds = userProfile.hrZoneBounds,
+            fastestSplitIndex = fastestSplitIdx,
+            comparison = comparison
+        )
+    }
+
+    fun computeHistoricalComparison(
+        current: WorkoutSession,
+        pastSameType30d: List<WorkoutSession>
+    ): WorkoutHistoricalComparison {
+        if (pastSameType30d.isEmpty()) {
+            return WorkoutHistoricalComparison(
+                exerciseType = current.exerciseType,
+                comparableSessionCount = 0,
+                avg30dDistanceKm = null,
+                avg30dPaceMinPerKm = null,
+                avg30dHeartRate = null,
+                distanceDeltaKm = null,
+                paceDeltaSecondsPerKm = null,
+                heartRateDeltaBpm = null,
+                headlineSummary = "First ${current.exerciseType} session in the past 30 days — baseline locked in for future comparisons."
+            )
+        }
+
+        val distPool = pastSameType30d.map { it.distanceKm }.filter { it > 0.05 }
+        val avgDist = if (distPool.isNotEmpty()) distPool.average() else null
+        val distDelta = if (avgDist != null && current.distanceKm > 0.05) {
+            kotlin.math.round((current.distanceKm - avgDist) * 100.0) / 100.0
+        } else null
+
+        val pacePool = pastSameType30d.mapNotNull { it.avgPaceMinPerKm }.filter { it in 1.5..30.0 }
+        val avgPace = if (pacePool.isNotEmpty()) pacePool.average() else null
+        val curPace = current.avgPaceMinPerKm
+        val paceDeltaSec = if (avgPace != null && curPace != null && curPace in 1.5..30.0) {
+            kotlin.math.round((curPace - avgPace) * 60.0).toInt()
+        } else null
+
+        val hrPool = pastSameType30d.map { it.avgHeartRate }.filter { it in 55..210 }
+        val avgHr = if (hrPool.isNotEmpty()) hrPool.average().toInt() else null
+        val hrDelta = if (avgHr != null && current.avgHeartRate in 55..210) {
+            current.avgHeartRate - avgHr
+        } else null
+
+        val parts = mutableListOf<String>()
+        if (distDelta != null && kotlin.math.abs(distDelta) >= 0.05) {
+            val absDist = String.format(java.util.Locale.US, "%.2f km", kotlin.math.abs(distDelta))
+            parts.add(if (distDelta >= 0) "$absDist farther" else "$absDist shorter")
+        }
+        if (paceDeltaSec != null && kotlin.math.abs(paceDeltaSec) >= 1) {
+            val absSec = kotlin.math.abs(paceDeltaSec)
+            parts.add(if (paceDeltaSec < 0) "${absSec}s/km faster" else "${absSec}s/km slower")
+        }
+        val headline = if (parts.isNotEmpty()) {
+            "${parts.joinToString(" and ")} than your 30-day ${current.exerciseType} average (${pastSameType30d.size} sessions)."
+        } else {
+            "Matches your 30-day ${current.exerciseType} baseline across ${pastSameType30d.size} sessions."
+        }
+
+        return WorkoutHistoricalComparison(
+            exerciseType = current.exerciseType,
+            comparableSessionCount = pastSameType30d.size,
+            avg30dDistanceKm = avgDist,
+            avg30dPaceMinPerKm = avgPace,
+            avg30dHeartRate = avgHr,
+            distanceDeltaKm = distDelta,
+            paceDeltaSecondsPerKm = paceDeltaSec,
+            heartRateDeltaBpm = hrDelta,
+            headlineSummary = headline
+        )
     }
 
     private fun computeCardioLoadMetrics(
@@ -879,7 +1124,7 @@ class HealthRepository(
             todayRhr = rhr,
             historicalRhrList = pastRhr,
             todaySleepMinutes = totalSleepMinutes,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             todayRespiratoryRate = 14.5
         )
 
@@ -895,7 +1140,7 @@ class HealthRepository(
         val sleepResult = SleepEngine.calculateSleepPerformance(
             totalAsleepMinutes = totalSleepMinutes,
             timeInBedMinutes = totalSleepMinutes + awake,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             deepMinutes = deep,
             remMinutes = rem,
             lightMinutes = light,
@@ -938,7 +1183,7 @@ class HealthRepository(
             targetCardioLoadMin = targetRange.first,
             targetCardioLoadMax = targetRange.second,
             totalSleepMinutes = totalSleepMinutes,
-            sleepNeedMinutes = userProfile.targetSleepNeedMinutes,
+            sleepNeedMinutes = userProfile.referenceNorms.sleepNeedMinutes,
             sleepEfficiencyPercent = sleepResult.efficiencyPercent,
             deepSleepMinutes = deep,
             remSleepMinutes = rem,
@@ -1018,7 +1263,7 @@ class HealthRepository(
         val sleepPerf = SleepEngine.calculateSleepPerformance(
             totalAsleepMinutes = sleepDuration,
             timeInBedMinutes = timeInBed,
-            sleepNeedMinutes = profile.targetSleepNeedMinutes,
+            sleepNeedMinutes = profile.referenceNorms.sleepNeedMinutes,
             deepMinutes = deep,
             remMinutes = rem,
             lightMinutes = light,
@@ -1033,7 +1278,7 @@ class HealthRepository(
             todayRhr = rhr,
             historicalRhrList = listOf(57, 56, 58, 55, 56, 57),
             todaySleepMinutes = sleepDuration,
-            sleepNeedMinutes = profile.targetSleepNeedMinutes,
+            sleepNeedMinutes = profile.referenceNorms.sleepNeedMinutes,
             todayRespiratoryRate = rr
         )
 
@@ -1072,7 +1317,7 @@ class HealthRepository(
             targetCardioLoadMin = 65.0,
             targetCardioLoadMax = 105.0,
             totalSleepMinutes = sleepDuration,
-            sleepNeedMinutes = profile.targetSleepNeedMinutes,
+            sleepNeedMinutes = profile.referenceNorms.sleepNeedMinutes,
             sleepEfficiencyPercent = sleepPerf.efficiencyPercent,
             deepSleepMinutes = deep,
             remSleepMinutes = rem,

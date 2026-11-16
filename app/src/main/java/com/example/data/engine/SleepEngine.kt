@@ -19,6 +19,117 @@ object SleepEngine {
     private const val NAP_MAX_MINUTES = 180L
 
     /**
+     * Source priority for Health Connect sleep deduplication:
+     * Fitbit > Google Fit > Other wearables/apps.
+     */
+    fun sourcePriority(packageName: String): Int = when {
+        packageName.contains("fitbit", ignoreCase = true) -> 30
+        packageName.equals("com.google.android.apps.fitness", ignoreCase = true) -> 20
+        packageName.contains("fitness", ignoreCase = true) -> 15
+        else -> 10
+    }
+
+    /**
+     * Generic interval representation enabling sweep-line deduplication across Health Connect
+     * packages (e.g., Fitbit + Google Fit writing overlapping sleep sessions for the same night).
+     */
+    data class RawSleepSessionInput(
+        val id: String,
+        val startTime: Instant,
+        val endTime: Instant,
+        val sourcePackage: String,
+        val stages: List<SleepStageInterval> = emptyList()
+    )
+
+    /**
+     * Deduplicates overlapping sleep sessions using source prioritization (Fitbit > Google Fit > others,
+     * preferring sessions that contain sleep stages) + sweep-line non-overlapping interval carving.
+     * Prevents multi-app duplicate sessions from summing into impossible totals (e.g. 31h 05m).
+     */
+    fun deduplicateSleepInputs(sessions: List<RawSleepSessionInput>): List<RawSleepSessionInput> {
+        if (sessions.isEmpty()) return emptyList()
+
+        // Sort highest priority first, then stage-richness, then longest duration
+        val prioritized = sessions
+            .filter { it.endTime.isAfter(it.startTime) }
+            .sortedWith(
+                compareByDescending<RawSleepSessionInput> { sourcePriority(it.sourcePackage) }
+                    .thenByDescending { if (it.stages.isNotEmpty()) 1 else 0 }
+                    .thenByDescending { ChronoUnit.MINUTES.between(it.startTime, it.endTime) }
+            )
+
+        val accepted = mutableListOf<RawSleepSessionInput>()
+
+        for (candidate in prioritized) {
+            var remainingSegments = listOf(candidate.startTime to candidate.endTime)
+
+            for (existing in accepted) {
+                val nextSegments = mutableListOf<Pair<Instant, Instant>>()
+                for ((segStart, segEnd) in remainingSegments) {
+                    // No overlap
+                    if (!segEnd.isAfter(existing.startTime) || !segStart.isBefore(existing.endTime)) {
+                        nextSegments.add(segStart to segEnd)
+                    } else {
+                        // Left uncovered sliver
+                        if (segStart.isBefore(existing.startTime)) {
+                            nextSegments.add(segStart to existing.startTime)
+                        }
+                        // Right uncovered sliver
+                        if (segEnd.isAfter(existing.endTime)) {
+                            nextSegments.add(existing.endTime to segEnd)
+                        }
+                    }
+                }
+                remainingSegments = nextSegments
+                if (remainingSegments.isEmpty()) break
+            }
+
+            // Keep only meaningful non-overlapping segments (>= 15 mins to ignore cross-app boundary jitter)
+            for ((segStart, segEnd) in remainingSegments) {
+                val mins = ChronoUnit.MINUTES.between(segStart, segEnd)
+                if (mins >= 15L) {
+                    val clippedStages = candidate.stages.mapNotNull { st ->
+                        val s = if (st.startTime.isBefore(segStart)) segStart else st.startTime
+                        val e = if (st.endTime.isAfter(segEnd)) segEnd else st.endTime
+                        val d = ChronoUnit.MINUTES.between(s, e).toInt()
+                        if (d > 0) st.copy(startTime = s, endTime = e, durationMinutes = d) else null
+                    }
+                    accepted.add(
+                        candidate.copy(
+                            startTime = segStart,
+                            endTime = segEnd,
+                            stages = clippedStages
+                        )
+                    )
+                }
+            }
+        }
+
+        return accepted.sortedBy { it.startTime }
+    }
+
+    /**
+     * Sweep-line merges any overlapping stage intervals inside a single session so total stage
+     * minutes never exceed the physical [startTime, endTime] window.
+     */
+    fun sweepMergeStages(stages: List<SleepStageInterval>): List<SleepStageInterval> {
+        if (stages.isEmpty()) return emptyList()
+        val sorted = stages.filter { it.endTime.isAfter(it.startTime) }.sortedBy { it.startTime }
+        val result = mutableListOf<SleepStageInterval>()
+        var cursor: Instant? = null
+        for (st in sorted) {
+            val effectiveStart = if (cursor != null && st.startTime.isBefore(cursor)) cursor else st.startTime
+            if (!st.endTime.isAfter(effectiveStart)) continue
+            val mins = ChronoUnit.MINUTES.between(effectiveStart, st.endTime).toInt()
+            if (mins > 0) {
+                result.add(st.copy(startTime = effectiveStart, durationMinutes = mins))
+                cursor = st.endTime
+            }
+        }
+        return result
+    }
+
+    /**
      * Upgraded Sleep Performance Score Formula (0 - 100%):
      * - 50% Duration Score: min(100, (Time Asleep / Sleep Need) * 100)
      * - 25% Restorative Stages Score: min(100, (RestorativeRatio / 0.42) * 100) where RestorativeRatio = (Deep + REM) / Time Asleep
@@ -100,45 +211,68 @@ object SleepEngine {
     }
 
     /**
-     * Parses Health Connect SleepSessionRecord list into a separated Main Overnight Sleep
-     * session and Naps, calculating stage timeline, Latency, WASO, interruptions, and HR dip.
+     * Parses Health Connect SleepSessionRecord list with sweep-line deduplication across sources,
+     * separating Main Overnight Sleep vs Naps, stage timeline, Latency, WASO, interruptions, and HR dip.
      */
     fun parseSleepSessions(
         sessions: List<SleepSessionRecord>,
         hrCurve: List<SleepHeartRatePoint> = emptyList(),
         daytimeRhr: Int = 58
     ): ParsedSleepBundle {
-        if (sessions.isEmpty()) {
+        val rawInputs = sessions.map { rec ->
+            RawSleepSessionInput(
+                id = rec.metadata.id.ifBlank { rec.startTime.toEpochMilli().toString() },
+                startTime = rec.startTime,
+                endTime = rec.endTime,
+                sourcePackage = rec.metadata.dataOrigin.packageName,
+                stages = convertRecordStages(rec)
+            )
+        }
+        return parseDeduplicatedInputs(rawInputs, hrCurve, daytimeRhr)
+    }
+
+    fun parseDeduplicatedInputs(
+        rawSessions: List<RawSleepSessionInput>,
+        hrCurve: List<SleepHeartRatePoint> = emptyList(),
+        daytimeRhr: Int = 58
+    ): ParsedSleepBundle {
+        val deduplicated = deduplicateSleepInputs(rawSessions)
+        if (deduplicated.isEmpty()) {
             return ParsedSleepBundle(mainSession = null, napMinutes = 0, napCount = 0)
         }
 
-        val sortedByDuration = sessions.sortedByDescending {
+        val sortedByDuration = deduplicated.sortedByDescending {
             ChronoUnit.MINUTES.between(it.startTime, it.endTime)
         }
         val mainRecord = sortedByDuration.first()
         val mainDuration = ChronoUnit.MINUTES.between(mainRecord.startTime, mainRecord.endTime).coerceAtLeast(0L)
 
-        // Separate naps (< 3h or shorter secondary sessions)
+        // Separate naps (< 3h or shorter non-overlapping secondary sessions)
         var napMins = 0
         var napCount = 0
         for (session in sortedByDuration) {
-            if (session == mainRecord && mainDuration >= NAP_MAX_MINUTES) continue
+            if (session === mainRecord && mainDuration >= NAP_MAX_MINUTES) continue
             val dur = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(0)
             if (dur > 0) {
-                if (session == mainRecord && mainDuration < NAP_MAX_MINUTES && sortedByDuration.size == 1) {
-                    // Only a short nap exists today; credit toward sleep debt without replacing main overnight architecture
+                if (session === mainRecord && mainDuration < NAP_MAX_MINUTES && sortedByDuration.size == 1) {
                     napMins += dur
                     napCount++
                     return ParsedSleepBundle(mainSession = null, napMinutes = napMins, napCount = napCount)
-                } else if (session != mainRecord) {
+                } else if (session !== mainRecord) {
                     napMins += dur
                     napCount++
                 }
             }
         }
 
-        // Parse main overnight session stages chronologically
-        val parsedIntervals = parseStageIntervals(mainRecord)
+        // Parse main overnight session stages chronologically with sweep-line merge
+        val parsedIntervals = sweepMergeStages(
+            if (mainRecord.stages.isNotEmpty()) {
+                mainRecord.stages
+            } else {
+                synthesizeStagesForSpan(mainRecord.startTime, mainRecord.endTime)
+            }
+        )
         val continuity = analyzeStageContinuity(parsedIntervals)
 
         var deepMins = 0
@@ -170,7 +304,7 @@ object SleepEngine {
 
         val totalStageBasis = max(1, totalAsleep + awakeMins).toDouble()
         val detail = DetailedSleepSession(
-            id = mainRecord.metadata.id.ifBlank { mainRecord.startTime.toEpochMilli().toString() },
+            id = mainRecord.id,
             startTime = mainRecord.startTime,
             endTime = mainRecord.endTime,
             totalSleepMinutes = totalAsleep,
@@ -203,38 +337,38 @@ object SleepEngine {
         )
     }
 
-    private fun parseStageIntervals(record: SleepSessionRecord): List<SleepStageInterval> {
-        if (record.stages.isNotEmpty()) {
-            return record.stages
-                .sortedBy { it.startTime }
-                .mapNotNull { stage ->
-                    val mins = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt()
-                    if (mins <= 0) return@mapNotNull null
-                    val mapped = when (stage.stage) {
-                        SleepSessionRecord.STAGE_TYPE_DEEP -> SleepStageType.DEEP
-                        SleepSessionRecord.STAGE_TYPE_REM -> SleepStageType.REM
-                        SleepSessionRecord.STAGE_TYPE_AWAKE,
-                        SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> SleepStageType.AWAKE
-                        else -> SleepStageType.LIGHT
-                    }
-                    SleepStageInterval(
-                        stage = mapped,
-                        startTime = stage.startTime,
-                        endTime = stage.endTime,
-                        durationMinutes = mins
-                    )
+    private fun convertRecordStages(record: SleepSessionRecord): List<SleepStageInterval> {
+        if (record.stages.isEmpty()) return emptyList()
+        return record.stages
+            .sortedBy { it.startTime }
+            .mapNotNull { stage ->
+                val mins = ChronoUnit.MINUTES.between(stage.startTime, stage.endTime).toInt()
+                if (mins <= 0) return@mapNotNull null
+                val mapped = when (stage.stage) {
+                    SleepSessionRecord.STAGE_TYPE_DEEP -> SleepStageType.DEEP
+                    SleepSessionRecord.STAGE_TYPE_REM -> SleepStageType.REM
+                    SleepSessionRecord.STAGE_TYPE_AWAKE,
+                    SleepSessionRecord.STAGE_TYPE_OUT_OF_BED -> SleepStageType.AWAKE
+                    else -> SleepStageType.LIGHT
                 }
-        }
+                SleepStageInterval(
+                    stage = mapped,
+                    startTime = stage.startTime,
+                    endTime = stage.endTime,
+                    durationMinutes = mins
+                )
+            }
+    }
 
-        // Synthesize realistic stage distribution if provider wrote a SleepSessionRecord without stage annotations
-        val totalMins = ChronoUnit.MINUTES.between(record.startTime, record.endTime).toInt().coerceAtLeast(1)
+    private fun synthesizeStagesForSpan(startTime: Instant, endTime: Instant): List<SleepStageInterval> {
+        val totalMins = ChronoUnit.MINUTES.between(startTime, endTime).toInt().coerceAtLeast(1)
         val deep = (totalMins * 0.20).toInt()
         val rem = (totalMins * 0.23).toInt()
         val awake = (totalMins * 0.04).toInt()
         val light = (totalMins - deep - rem - awake).coerceAtLeast(0)
 
         val result = mutableListOf<SleepStageInterval>()
-        var cursor = record.startTime
+        var cursor = startTime
         fun append(type: SleepStageType, mins: Int) {
             if (mins <= 0) return
             val next = cursor.plus(mins.toLong(), ChronoUnit.MINUTES)
@@ -265,12 +399,10 @@ object SleepEngine {
             return SleepContinuityMetrics(latencyMinutes = sorted.sumOf { it.durationMinutes })
         }
 
-        // Initial AWAKE block(s) starting from bedtime -> Sleep Latency
         val latency = sorted.take(firstAsleepIdx)
             .filter { it.stage == SleepStageType.AWAKE }
             .sumOf { it.durationMinutes }
 
-        // Mid-sleep AWAKE intervals strictly between sleep onset and final wake onset -> WASO
         var waso = 0
         var fullCount = 0
         var fullMins = 0
@@ -309,14 +441,8 @@ object SleepEngine {
     fun generatePreviewSleepData(date: LocalDate = LocalDate.now()): DetailedSleepSession {
         val zone = ZoneId.systemDefault()
         val start = date.atTime(2, 44).atZone(zone).toInstant()
-        val end = date.atTime(10, 45).atZone(zone).toInstant() // 481 mins total
+        val end = date.atTime(10, 45).atZone(zone).toInstant()
 
-        // Sum verification:
-        // Awake: 4 + 2 + 2 = 8m (Latency 4m, WASO 4m from 2 brief wake-ups)
-        // Light: 24 + 48 + 42 + 46 + 50 + 52 = 262m (4h 22m)
-        // Deep:  38 + 32 + 23 = 93m (1h 33m)
-        // REM:   22 + 30 + 34 + 32 = 118m (1h 58m)
-        // Total Asleep = 262 + 93 + 118 = 473m (7h 53m); Total Time in Bed = 481m (8h 01m)
         val specs = listOf(
             SleepStageType.AWAKE to 4,
             SleepStageType.LIGHT to 24,
@@ -344,7 +470,6 @@ object SleepEngine {
             cursor = next
         }
 
-        // Smooth aligned sleeping heart rate curve (lower during deep SWS, mild rise in REM/wake)
         val hrValues = listOf(
             64, 62, 58, 55, 53, 52, 54, 57, 60, 58,
             56, 53, 52, 54, 56, 59, 61, 57, 55, 54,

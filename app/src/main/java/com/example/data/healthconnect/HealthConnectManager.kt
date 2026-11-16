@@ -127,7 +127,11 @@ class HealthConnectManager(private val context: Context) {
         return writeSuffixes.all { it in grantedSuffixes }
     }
 
-    suspend fun readHeartRateSamples(startTime: Instant, endTime: Instant): List<Pair<Int, Int>> {
+    suspend fun readHeartRateSamples(
+        startTime: Instant,
+        endTime: Instant,
+        activeWorkoutWindows: List<Pair<Instant, Instant>> = emptyList()
+    ): List<Pair<Int, Int>> {
         val client = getClient() ?: return emptyList()
         if (startTime.isAfter(endTime)) return emptyList()
         return try {
@@ -152,22 +156,12 @@ class HealthConnectManager(private val context: Context) {
                 }
                 pageToken = response.pageToken
                 pages++
-            } while (pageToken != null && pages < 10)
+            } while (pageToken != null && pages < 12)
 
-            if (rawSamples.isEmpty()) return emptyList()
-            rawSamples.sortBy { it.first }
-
-            val weightedSamples = ArrayList<Pair<Int, Int>>(rawSamples.size)
-            for (i in rawSamples.indices) {
-                val durationSec = if (i < rawSamples.lastIndex) {
-                    Duration.between(rawSamples[i].first, rawSamples[i + 1].first)
-                        .seconds.toInt().coerceIn(1, 60)
-                } else {
-                    15
-                }
-                weightedSamples.add(Pair(rawSamples[i].second, durationSec))
-            }
-            weightedSamples
+            com.example.data.engine.StrainEngine.computeWeightedHrSamples(
+                rawSamples = rawSamples,
+                activeWorkoutWindows = activeWorkoutWindows
+            )
         } catch (e: Throwable) {
             emptyList()
         }

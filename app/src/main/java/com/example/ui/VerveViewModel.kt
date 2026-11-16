@@ -8,6 +8,13 @@ import com.example.data.healthconnect.HealthConnectRawReport
 import com.example.data.healthconnect.HealthSyncSummary
 import com.example.data.model.AiChatMessage
 import com.example.data.model.DailySummary
+import com.example.data.model.DashboardTileId
+import com.example.data.model.DashboardViewDensity
+import com.example.data.model.MetricCatalog
+import com.example.data.model.MetricInfoContent
+import com.example.data.model.MetricType
+import com.example.data.model.PostWorkoutSummaryData
+import com.example.data.model.TodayDashboardConfig
 import com.example.data.model.UserProfile
 import com.example.data.model.WorkoutSession
 import com.example.data.repository.HealthRepository
@@ -15,12 +22,15 @@ import com.example.service.ActiveWorkoutState
 import com.example.service.ActivityKind
 import com.example.service.ActivityTrackingService
 import com.example.service.WorkoutTrackerController
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
 
@@ -59,6 +69,9 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
     private val _userProfile = MutableStateFlow(repository.userProfile)
     val userProfile: StateFlow<UserProfile> = _userProfile.asStateFlow()
 
+    private val _dashboardConfig = MutableStateFlow(repository.loadDashboardConfig())
+    val dashboardConfig: StateFlow<TodayDashboardConfig> = _dashboardConfig.asStateFlow()
+
     val activeWorkoutState: StateFlow<ActiveWorkoutState> = WorkoutTrackerController.state
 
     val analyticsSnapshot: StateFlow<com.example.data.engine.VerveAnalyticsSnapshot> = repository.analyticsSnapshot
@@ -68,6 +81,11 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _isInspectingHealthData = MutableStateFlow(false)
     val isInspectingHealthData: StateFlow<Boolean> = _isInspectingHealthData.asStateFlow()
+
+    private val _postWorkoutSummary = MutableStateFlow<PostWorkoutSummaryData?>(null)
+    val postWorkoutSummary: StateFlow<PostWorkoutSummaryData?> = _postWorkoutSummary.asStateFlow()
+
+    private var liveHrPollJob: Job? = null
 
     init {
         checkPermissions()
@@ -213,6 +231,48 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
     fun updateProfile(newProfile: UserProfile) {
         repository.userProfile = newProfile
         _userProfile.value = newProfile
+        refreshData()
+    }
+
+    fun setDashboardViewDensity(density: DashboardViewDensity) {
+        val updated = _dashboardConfig.value.copy(viewDensity = density)
+        _dashboardConfig.value = updated
+        repository.saveDashboardConfig(updated)
+    }
+
+    fun addDashboardTile(tile: DashboardTileId) {
+        val updated = _dashboardConfig.value.withTileAdded(tile)
+        _dashboardConfig.value = updated
+        repository.saveDashboardConfig(updated)
+    }
+
+    fun removeDashboardTile(tile: DashboardTileId) {
+        val updated = _dashboardConfig.value.withTileRemoved(tile)
+        _dashboardConfig.value = updated
+        repository.saveDashboardConfig(updated)
+    }
+
+    fun moveDashboardTile(fromIndex: Int, toIndex: Int) {
+        val updated = _dashboardConfig.value.withTileMoved(fromIndex, toIndex)
+        _dashboardConfig.value = updated
+        repository.saveDashboardConfig(updated)
+    }
+
+    fun resetDashboardDefaults() {
+        val updated = TodayDashboardConfig()
+        _dashboardConfig.value = updated
+        repository.saveDashboardConfig(updated)
+    }
+
+    fun buildMetricInfo(type: MetricType): MetricInfoContent {
+        val current = todaySummary.value ?: repository.getDefaultTodaySummary()
+        return MetricCatalog.buildInfo(
+            type = type,
+            summary = current,
+            analytics = analyticsSnapshot.value,
+            history = recentSummaries.value,
+            profile = userProfile.value
+        )
     }
 
     fun openHealthConnectSettings(ctx: Context) {
@@ -228,16 +288,39 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startTrackedActivity(context: Context, kind: ActivityKind, useGps: Boolean) {
+        val profile = _userProfile.value
+        val rhr = todaySummary.value?.restingHeartRate ?: profile.baselineRestingHeartRate
         WorkoutTrackerController.startWorkout(
             kind = kind,
             useGps = useGps,
-            weightKg = _userProfile.value.weightKg
+            weightKg = profile.weightKg,
+            restingHeartRate = rhr,
+            maxHeartRate = profile.estimatedMaxHeartRate,
+            biologicalSex = profile.biologicalSex
         )
+        startLiveHrPolling()
         if (useGps) {
             try {
                 ActivityTrackingService.start(context)
             } catch (e: Exception) {
                 // Fall back to timer + MET tracking if OS blocks background start
+            }
+        }
+    }
+
+    private fun startLiveHrPolling() {
+        liveHrPollJob?.cancel()
+        liveHrPollJob = viewModelScope.launch {
+            while (isActive) {
+                val st = activeWorkoutState.value
+                if (!st.isActive) break
+                if (!st.isPaused && _hasPermissions.value) {
+                    val bpm = repository.pollLatestHeartRateBpm()
+                    if (bpm != null) {
+                        WorkoutTrackerController.onLiveHeartRateSample(bpm)
+                    }
+                }
+                delay(12_000L)
             }
         }
     }
@@ -251,6 +334,8 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
         customTitle: String? = null,
         onComplete: (WorkoutSession?, Boolean) -> Unit
     ) {
+        liveHrPollJob?.cancel()
+        liveHrPollJob = null
         ActivityTrackingService.stop(context)
         val snapshot = WorkoutTrackerController.stopAndReset()
         if (!snapshot.isActive || snapshot.elapsedSeconds < 5L) {
@@ -271,8 +356,19 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
                     durationSeconds = snapshot.elapsedSeconds,
                     distanceKm = snapshot.distanceKm,
                     activeCalories = snapshot.estimatedActiveCalories,
-                    avgSpeedMps = snapshot.avgSpeedMps
+                    avgSpeedMps = snapshot.avgSpeedMps,
+                    elevationGainMeters = snapshot.elevationGainMeters,
+                    splits = snapshot.kmSplits,
+                    recordedZoneDistribution = snapshot.zoneDistributionMinutes,
+                    recordedAvgHr = snapshot.currentHeartRateBpm.takeIf { it > 45 },
+                    recordedTrimp = snapshot.liveTrimp
                 )
+                val postSummary = repository.buildPostWorkoutSummary(
+                    workout = workout,
+                    durationSeconds = snapshot.elapsedSeconds,
+                    syncedToHealthConnect = syncedToHc
+                )
+                _postWorkoutSummary.value = postSummary
                 _syncSummary.value = HealthSyncSummary(
                     isSuccess = true,
                     distanceKm = workout.distanceKm,
@@ -292,7 +388,22 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun openSavedWorkoutSummary(workout: WorkoutSession, onReady: () -> Unit) {
+        viewModelScope.launch {
+            val durSec = java.time.temporal.ChronoUnit.SECONDS.between(workout.startTime, workout.endTime)
+                .coerceAtLeast((workout.durationMinutes * 60).toLong())
+            _postWorkoutSummary.value = repository.buildPostWorkoutSummary(
+                workout = workout,
+                durationSeconds = durSec,
+                syncedToHealthConnect = workout.id.startsWith("hc_")
+            )
+            onReady()
+        }
+    }
+
     fun discardTrackedActivity(context: Context) {
+        liveHrPollJob?.cancel()
+        liveHrPollJob = null
         ActivityTrackingService.stop(context)
         WorkoutTrackerController.stopAndReset()
     }

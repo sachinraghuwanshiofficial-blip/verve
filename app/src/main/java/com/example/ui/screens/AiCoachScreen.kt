@@ -72,6 +72,7 @@ fun AiCoachScreen(
     val messages by viewModel.chatMessages.collectAsState()
     val isTyping by viewModel.isCoachTyping.collectAsState()
     val todaySummary by viewModel.todaySummary.collectAsState()
+    val userProfile by viewModel.userProfile.collectAsState()
 
     var inputText by remember { mutableStateOf(initialPrompt ?: "") }
     val listState = rememberLazyListState()
@@ -93,11 +94,11 @@ fun AiCoachScreen(
     }
 
     val defaultChips = listOf(
+        "How should I train today for ${userProfile.primaryGoal.label}?",
         "Why is my recovery score at this level?",
         "Should I train hard or take a rest day?",
         "How does my sleep debt affect my strain?",
-        "Explain my overnight HRV vs baseline",
-        "What's my target strain for today?"
+        "Explain my overnight HRV vs baseline"
     )
 
     Column(
@@ -142,7 +143,7 @@ fun AiCoachScreen(
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = "Sports Science & Biometrics Intelligence",
+                    text = "Goal: ${userProfile.primaryGoal.label} • Max HR ${userProfile.estimatedMaxHeartRate} bpm",
                     style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                     color = Color(0xFFA78BFA)
                 )

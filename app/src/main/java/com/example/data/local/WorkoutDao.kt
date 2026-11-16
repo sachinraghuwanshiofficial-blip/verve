@@ -18,6 +18,12 @@ interface WorkoutDao {
     @Query("SELECT * FROM workout_sessions ORDER BY startTime DESC LIMIT :limit")
     fun getRecentWorkouts(limit: Int = 20): Flow<List<WorkoutEntity>>
 
+    @Query("SELECT * FROM workout_sessions ORDER BY startTime DESC LIMIT :limit")
+    suspend fun getRecentWorkoutsSync(limit: Int = 60): List<WorkoutEntity>
+
+    @Query("SELECT * FROM workout_sessions WHERE id = :id LIMIT 1")
+    suspend fun getWorkoutByIdSync(id: String): WorkoutEntity?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertWorkouts(entities: List<WorkoutEntity>)
 

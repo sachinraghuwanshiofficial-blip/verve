@@ -39,7 +39,9 @@ import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -49,8 +51,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.model.MetricType
 import com.example.data.model.SleepTimelineSerializer
 import com.example.ui.VerveViewModel
+import com.example.ui.components.InfoIconButton
+import com.example.ui.components.MetricInfoBottomSheet
 import com.example.ui.components.SingleRingGauge
 import com.example.ui.components.SleepArchitectureHypnogram
 import com.example.ui.components.SleepConsistencyCard
@@ -71,7 +76,6 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -79,10 +83,12 @@ fun SleepDetailScreen(
     viewModel: VerveViewModel,
     onNavigateBack: () -> Unit,
     onOpenAiCoach: (String) -> Unit,
+    onOpenMetricDetail: (MetricType) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val todaySummary by viewModel.todaySummary.collectAsState()
     val analytics by viewModel.analyticsSnapshot.collectAsState()
+    var activeInfoMetric by remember { mutableStateOf<MetricType?>(null) }
     val timeFormatter = remember {
         DateTimeFormatter.ofPattern("h:mm a").withZone(ZoneId.systemDefault())
     }
@@ -144,6 +150,7 @@ fun SleepDetailScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
+                        .clickable { onOpenMetricDetail(MetricType.SLEEP_PERFORMANCE) }
                         .testTag("sleep_hero_card"),
                     shape = RoundedCornerShape(24.dp),
                     colors = CardDefaults.cardColors(containerColor = SleepCardBg),
@@ -152,9 +159,25 @@ fun SleepDetailScreen(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(24.dp),
+                            .padding(20.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Overnight Sleep Performance",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = TextSecondary
+                            )
+                            InfoIconButton(
+                                onClick = { activeInfoMetric = MetricType.SLEEP_PERFORMANCE },
+                                contentDescription = "Sleep Performance Info",
+                                testTag = "info_button_sleep_hero"
+                            )
+                        }
                         SingleRingGauge(
                             score = summary.sleepScore.toFloat(),
                             maxScore = 100f,
@@ -290,18 +313,29 @@ fun SleepDetailScreen(
                     border = BorderStroke(1.dp, DarkBorder)
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.Bedtime,
-                                contentDescription = "Hypnogram Sleep Stages",
-                                tint = SleepStageCyan,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Hypnogram & Overnight HR",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onSurface
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(
+                                    imageVector = Icons.Default.Bedtime,
+                                    contentDescription = "Hypnogram Sleep Stages",
+                                    tint = SleepStageCyan,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Hypnogram & Overnight HR",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            InfoIconButton(
+                                onClick = { activeInfoMetric = MetricType.SLEEP_PERFORMANCE },
+                                contentDescription = "Hypnogram Info",
+                                testTag = "info_button_sleep_hypnogram"
                             )
                         }
 
@@ -330,24 +364,36 @@ fun SleepDetailScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp)
+                        .clickable { onOpenMetricDetail(MetricType.SLEEP_PERFORMANCE) }
                         .testTag("sleep_continuity_card"),
                     shape = RoundedCornerShape(20.dp),
                     colors = CardDefaults.cardColors(containerColor = SleepCardBg),
                     border = BorderStroke(1.dp, DarkBorder)
                 ) {
                     Column(modifier = Modifier.padding(20.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(
-                                imageVector = Icons.Default.NightlightRound,
-                                contentDescription = "Sleep Continuity and Quality",
-                                tint = SleepStagePurple,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Sleep Continuity & Quality",
-                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.onSurface
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(
+                                    imageVector = Icons.Default.NightlightRound,
+                                    contentDescription = "Sleep Continuity and Quality",
+                                    tint = SleepStagePurple,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Sleep Continuity & Quality",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            InfoIconButton(
+                                onClick = { activeInfoMetric = MetricType.SLEEP_PERFORMANCE },
+                                contentDescription = "Sleep Continuity Info",
+                                testTag = "info_button_sleep_continuity"
                             )
                         }
 
@@ -403,6 +449,8 @@ fun SleepDetailScreen(
                 Spacer(modifier = Modifier.height(16.dp))
                 SleepConsistencyCard(
                     consistency = analytics.sleepConsistency,
+                    onCardClick = { onOpenMetricDetail(MetricType.SLEEP_CONSISTENCY) },
+                    onInfoClick = { activeInfoMetric = MetricType.SLEEP_CONSISTENCY },
                     modifier = Modifier.padding(horizontal = 16.dp)
                 )
             }
@@ -551,6 +599,14 @@ fun SleepDetailScreen(
                 }
             }
         }
+    }
+
+    activeInfoMetric?.let { metricType ->
+        MetricInfoBottomSheet(
+            info = viewModel.buildMetricInfo(metricType),
+            onDismiss = { activeInfoMetric = null },
+            onOpenTrendDetail = { onOpenMetricDetail(metricType) }
+        )
     }
 }
 

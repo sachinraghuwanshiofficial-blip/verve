@@ -174,18 +174,38 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `short run live speed updates pace immediately even before 30 meters`() {
-        val state = com.example.service.ActiveWorkoutState(
+    fun `warmup filter suppresses erratic initial pace until 10 seconds and 10 meters`() {
+        val warmupByTime = com.example.service.ActiveWorkoutState(
             isActive = true,
             activityKind = com.example.service.ActivityKind.RUNNING,
             elapsedSeconds = 6L,
-            distanceMeters = 12.0, // 12m short run
-            currentSpeedMps = 2.5, // 9.0 km/h -> 6:40 min/km
+            distanceMeters = 15.0,
+            currentSpeedMps = 2.8,
+            rollingSpeedMps = 2.6,
             isGpsEnabled = true,
             userWeightKg = 70.0
         )
-        assertEquals(6.667, state.paceMinPerKm ?: 0.0, 0.05)
-        assertEquals(8.333, state.avgPaceMinPerKm ?: 0.0, 0.05)
+        assertTrue(!warmupByTime.isPaceStable)
+        assertEquals(null, warmupByTime.paceMinPerKm)
+        assertEquals(null, warmupByTime.avgPaceMinPerKm)
+
+        val warmupByDistance = warmupByTime.copy(elapsedSeconds = 12L, distanceMeters = 6.0)
+        assertTrue(!warmupByDistance.isPaceStable)
+        assertEquals(null, warmupByDistance.paceMinPerKm)
+
+        val stabilized = com.example.service.ActiveWorkoutState(
+            isActive = true,
+            activityKind = com.example.service.ActivityKind.RUNNING,
+            elapsedSeconds = 20L,
+            distanceMeters = 60.0,
+            currentSpeedMps = 3.0,
+            rollingSpeedMps = 2.9,
+            isGpsEnabled = true,
+            userWeightKg = 70.0
+        )
+        assertTrue(stabilized.isPaceStable)
+        assertEquals(5.556, stabilized.paceMinPerKm ?: 0.0, 0.05)
+        assertEquals(5.747, stabilized.avgPaceMinPerKm ?: 0.0, 0.05)
     }
 
     @Test
@@ -359,5 +379,323 @@ class ExampleUnitTest {
             totalDailyStrain = 16.0
         )
         assertEquals(com.example.data.engine.TrainingStatus.OVERREACHING, overreaching.status)
+    }
+
+    @Test
+    fun `overlapping sleep sessions across Fitbit and Google Fit are deduplicated without 31h inflation`() {
+        val bedStart = java.time.Instant.parse("2026-04-10T23:00:00Z")
+        val bedEnd = bedStart.plusSeconds(450 * 60) // 7h 30m Fitbit main sleep
+
+        val fitbitStages = listOf(
+            com.example.data.model.SleepStageInterval(com.example.data.model.SleepStageType.LIGHT, bedStart, bedStart.plusSeconds(180 * 60), 180),
+            com.example.data.model.SleepStageInterval(com.example.data.model.SleepStageType.DEEP, bedStart.plusSeconds(180 * 60), bedStart.plusSeconds(270 * 60), 90),
+            com.example.data.model.SleepStageInterval(com.example.data.model.SleepStageType.REM, bedStart.plusSeconds(270 * 60), bedStart.plusSeconds(370 * 60), 100),
+            com.example.data.model.SleepStageInterval(com.example.data.model.SleepStageType.LIGHT, bedStart.plusSeconds(370 * 60), bedEnd, 80)
+        )
+
+        val fitStart = bedStart.minusSeconds(10 * 60) // 22:50
+        val fitEnd = bedEnd.plusSeconds(10 * 60)     // 06:40 (overlaps Fitbit completely)
+        val duplicateFitStart = bedStart
+        val duplicateFitEnd = bedEnd
+
+        val napStart = java.time.Instant.parse("2026-04-11T14:00:00Z")
+        val napEnd = napStart.plusSeconds(25 * 60) // 25m non-overlapping afternoon nap
+
+        val inputs = listOf(
+            SleepEngine.RawSleepSessionInput(
+                id = "fit-main",
+                startTime = fitStart,
+                endTime = fitEnd,
+                sourcePackage = "com.google.android.apps.fitness",
+                stages = emptyList()
+            ),
+            SleepEngine.RawSleepSessionInput(
+                id = "fitbit-main",
+                startTime = bedStart,
+                endTime = bedEnd,
+                sourcePackage = "com.fitbit.FitbitMobile",
+                stages = fitbitStages
+            ),
+            SleepEngine.RawSleepSessionInput(
+                id = "third-duplicate",
+                startTime = duplicateFitStart,
+                endTime = duplicateFitEnd,
+                sourcePackage = "com.thirdparty.sleep",
+                stages = emptyList()
+            ),
+            SleepEngine.RawSleepSessionInput(
+                id = "afternoon-nap",
+                startTime = napStart,
+                endTime = napEnd,
+                sourcePackage = "com.fitbit.FitbitMobile",
+                stages = emptyList()
+            )
+        )
+
+        val parsed = SleepEngine.parseDeduplicatedInputs(inputs)
+        val main = parsed.mainSession!!
+        assertEquals("Main sleep should match 7h30m Fitbit window cleanly", 450, main.totalSleepMinutes)
+        assertEquals("Time in bed must not double-count overlapping sources", 450, main.timeInBedMinutes)
+        assertEquals("Non-overlapping 25m nap credited separately", 25, parsed.napMinutes)
+        assertEquals(1, parsed.napCount)
+    }
+
+    @Test
+    fun `strain HR sampling caps gap dt at 5 minutes and drops isolated non-workout spikes`() {
+        val t0 = java.time.Instant.parse("2026-04-11T08:00:00Z")
+        val rawSamples = listOf(
+            t0 to 155,
+            // 4-hour background gap (14,400 seconds) -> must cap at 300 seconds (5 min)
+            t0.plusSeconds(4 * 3600) to 75,
+            // Isolated 198 bpm optical glitch outside workout window -> must be filtered out
+            t0.plusSeconds(4 * 3600 + 600) to 198,
+            t0.plusSeconds(4 * 3600 + 900) to 72
+        )
+
+        val weightedNoWorkout = StrainEngine.computeWeightedHrSamples(rawSamples, activeWorkoutWindows = emptyList())
+        assertEquals("Isolated spike > 185 bpm outside workout must be removed", 3, weightedNoWorkout.size)
+        assertEquals("4h gap dt must be capped at 300s", 300, weightedNoWorkout.first().second)
+        assertTrue("No sample > 185 bpm outside workout", weightedNoWorkout.none { it.first > 185 })
+
+        // Verify Zone 5 minutes are 0 when sparse gap & isolated spike are sanitized
+        val strainResult = StrainEngine.calculateStrain(
+            heartRateSamples = weightedNoWorkout,
+            restingHeartRate = 56,
+            maxHeartRate = 187,
+            sex = BiologicalSex.MALE
+        )
+        assertEquals("Zone 5 minutes must be 0", 0, strainResult.zoneDistribution.zone5Minutes)
+        assertTrue("Strain must remain moderate, not 15+ NEAT inflation", strainResult.strainScore < 6.0)
+
+        // When the 198 bpm sample is INSIDE an active ExerciseSessionRecord window, preserve it
+        val workoutWindow = t0.plusSeconds(4 * 3600 + 500) to t0.plusSeconds(4 * 3600 + 1200)
+        val weightedWithWorkout = StrainEngine.computeWeightedHrSamples(rawSamples, activeWorkoutWindows = listOf(workoutWindow))
+        assertEquals("Workout HR sample > 185 bpm must be preserved", 4, weightedWithWorkout.size)
+        assertTrue(weightedWithWorkout.any { it.first == 198 })
+    }
+
+    @Test
+    fun `user profile computes Tanaka max HR, 5 HR zones, Mifflin-St Jeor BMR, and norms`() {
+        val male30 = com.example.data.model.UserProfile(
+            age = 30,
+            biologicalSex = BiologicalSex.MALE,
+            weightKg = 75.0,
+            heightCm = 180.0,
+            primaryGoal = com.example.data.model.PrimaryGoal.BUILD_FITNESS,
+            hasCompletedOnboarding = true
+        )
+        // Tanaka: 208 - 0.7 * 30 = 187
+        assertEquals(187, male30.estimatedMaxHeartRate)
+        assertEquals(5, male30.hrZoneBounds.size)
+        assertEquals(187, male30.hrZoneBounds.last().maxBpm)
+        // Mifflin-St Jeor Male: 10*75 + 6.25*180 - 5*30 + 5 = 750 + 1125 - 150 + 5 = 1730 kcal
+        assertEquals(1730, male30.bmrKcal)
+        assertEquals(606, male30.dailyActiveCalorieTarget)
+        assertEquals(480, male30.referenceNorms.sleepNeedMinutes)
+
+        val female40 = com.example.data.model.UserProfile(
+            age = 40,
+            biologicalSex = BiologicalSex.FEMALE,
+            weightKg = 62.0,
+            heightCm = 165.0,
+            primaryGoal = com.example.data.model.PrimaryGoal.IMPROVE_SLEEP,
+            hasCompletedOnboarding = true
+        )
+        // Tanaka: 208 - 28 = 180
+        assertEquals(180, female40.estimatedMaxHeartRate)
+        // Mifflin-St Jeor Female: 620 + 1031.25 - 200 - 161 = 1290.25 -> 1290 kcal
+        assertEquals(1290, female40.bmrKcal)
+        assertEquals(510, female40.referenceNorms.sleepNeedMinutes)
+
+        val other25 = com.example.data.model.UserProfile(
+            age = 25,
+            biologicalSex = BiologicalSex.OTHER,
+            weightKg = 70.0,
+            heightCm = 172.0,
+            primaryGoal = com.example.data.model.PrimaryGoal.DAILY_WELLNESS,
+            hasCompletedOnboarding = true
+        )
+        assertEquals(190, other25.estimatedMaxHeartRate) // round(208 - 17.5) = 190 (round-to-even)
+    }
+
+    @Test
+    fun `metric catalog builds personalized info content and multi-timeframe series`() {
+        val today = java.time.LocalDate.now()
+        val bundle = com.example.data.engine.HealthConnectAnalyticsEngine.generateVerifiedPreviewBundle(today)
+        val profile = com.example.data.model.UserProfile(
+            age = 29,
+            biologicalSex = BiologicalSex.MALE,
+            weightKg = 72.0,
+            heightCm = 178.0,
+            primaryGoal = com.example.data.model.PrimaryGoal.DAILY_WELLNESS,
+            hasCompletedOnboarding = true
+        )
+        val history = (0 until 14).map { offset ->
+            val d = today.minusDays((13 - offset).toLong())
+            com.example.data.model.DailySummary(
+                date = d,
+                recoveryScore = 72 + (offset % 12),
+                recoveryState = RecoveryState.GREEN,
+                strainScore = 10.5 + (offset % 4),
+                targetStrainMin = 10.0,
+                targetStrainMax = 14.5,
+                sleepScore = 82 + (offset % 8),
+                hrvRmssd = 46.0 + offset * 0.5,
+                hrvBaselineMean = 48.0,
+                hrvBaselineStdDev = 5.0,
+                restingHeartRate = 56,
+                rhrBaselineMean = 57.0,
+                respiratoryRate = 14.6,
+                spo2 = 98.0,
+                skinTempDeltaCelsius = 0.0,
+                steps = 8420 + offset * 120,
+                distanceKm = 6.38,
+                activeCalories = 485,
+                totalCalories = 2190,
+                activeMinutes = 48,
+                cardioLoad = 68.0,
+                totalSleepMinutes = 452,
+                sleepNeedMinutes = 465,
+                sleepEfficiencyPercent = 94,
+                deepSleepMinutes = 90,
+                remSleepMinutes = 105,
+                lightSleepMinutes = 257,
+                awakeMinutes = 10,
+                sleepDebtMinutes = 13
+            )
+        }
+        val todaySummary = history.last()
+        val (energyCurve, markers) = com.example.data.engine.HealthConnectAnalyticsEngine.computeEnergyBankTrajectory(
+            startRecoveryPercent = todaySummary.recoveryScore,
+            date = today,
+            hrSamples = bundle.hrSamples,
+            workouts = bundle.workouts,
+            restingHeartRate = todaySummary.restingHeartRate,
+            maxHeartRate = profile.estimatedMaxHeartRate,
+            activeCalories = todaySummary.activeCalories
+        )
+        val vitals = com.example.data.engine.HealthConnectAnalyticsEngine.computeHealthMonitor(
+            currentHrv = todaySummary.hrvRmssd,
+            currentRhr = todaySummary.restingHeartRate,
+            currentRr = todaySummary.respiratoryRate,
+            currentSpo2 = todaySummary.spo2,
+            history7d = history
+        )
+        val stress = com.example.data.engine.HealthConnectAnalyticsEngine.classifyStressAndMovement(
+            date = today,
+            hrSamples = bundle.hrSamples,
+            timedSteps = bundle.timedSteps,
+            workouts = bundle.workouts,
+            sleepStartMillis = bundle.sleepSession.startTime.toEpochMilli(),
+            sleepEndMillis = bundle.sleepSession.endTime.toEpochMilli(),
+            restingHeartRate = todaySummary.restingHeartRate
+        )
+        val consistency = com.example.data.engine.HealthConnectAnalyticsEngine.computeSleepConsistency(
+            summaries7d = history,
+            sleepNeedMinutes = profile.referenceNorms.sleepNeedMinutes
+        )
+        val acwr = com.example.data.engine.HealthConnectAnalyticsEngine.computeTrainingStatus(
+            acute7dLoad = 78.0,
+            chronic28dLoad = 70.0,
+            workouts = bundle.workouts,
+            totalDailyStrain = todaySummary.strainScore
+        )
+        val snapshot = com.example.data.engine.VerveAnalyticsSnapshot(
+            date = today,
+            energyTrajectory = energyCurve,
+            workoutMarkers = markers,
+            currentEnergyPercent = energyCurve.lastOrNull()?.energyPercent ?: todaySummary.recoveryScore,
+            healthMonitorVitals = vitals,
+            stressBreakdown = stress,
+            sleepConsistency = consistency,
+            cardioAcwr = acwr,
+            todayHrSamples = bundle.hrSamples
+        )
+
+        val hrvInfo = com.example.data.model.MetricCatalog.buildInfo(
+            type = com.example.data.model.MetricType.HRV,
+            summary = todaySummary,
+            analytics = snapshot,
+            history = history,
+            profile = profile
+        )
+        assertTrue(hrvInfo.plainEnglishExplanation.isNotBlank())
+        assertTrue(hrvInfo.personalHealthyRangeFormatted.contains("ms"))
+        assertEquals(2, hrvInfo.actionableAdvice.size)
+
+        for (tf in com.example.data.model.MetricTimeframe.entries) {
+            val series = com.example.data.model.MetricCatalog.buildTimeSeries(
+                type = com.example.data.model.MetricType.HRV,
+                timeframe = tf,
+                todaySummary = todaySummary,
+                analytics = snapshot,
+                history = history,
+                profile = profile
+            )
+            assertTrue("Series ${tf.label} must contain data points", series.points.isNotEmpty())
+            assertTrue(series.baselineMax > series.baselineMin)
+        }
+
+        val zoneInfo = com.example.data.model.MetricCatalog.buildInfo(
+            type = com.example.data.model.MetricType.ZONE_MINUTES,
+            summary = todaySummary,
+            analytics = snapshot,
+            history = history,
+            profile = profile
+        )
+        assertTrue(zoneInfo.title.contains("Zone"))
+        assertEquals(2, zoneInfo.actionableAdvice.size)
+        val zoneSeries = com.example.data.model.MetricCatalog.buildTimeSeries(
+            type = com.example.data.model.MetricType.ZONE_MINUTES,
+            timeframe = com.example.data.model.MetricTimeframe.SEVEN_DAYS,
+            todaySummary = todaySummary,
+            analytics = snapshot,
+            history = history,
+            profile = profile
+        )
+        assertTrue(zoneSeries.points.isNotEmpty())
+    }
+
+    @Test
+    fun `customizable today dashboard config supports add, remove, reorder, row pairing, and persistence encoding`() {
+        val defaultConfig = com.example.data.model.TodayDashboardConfig()
+        assertEquals(
+            com.example.data.model.TodayDashboardConfig.DEFAULT_ACTIVE_TILES,
+            defaultConfig.activeTiles
+        )
+        assertTrue(com.example.data.model.DashboardTileId.VITALS_HRV in defaultConfig.availableTilesToAdd)
+
+        // Add tile from library
+        val withHrv = defaultConfig.withTileAdded(com.example.data.model.DashboardTileId.VITALS_HRV)
+        assertTrue(com.example.data.model.DashboardTileId.VITALS_HRV in withHrv.activeTiles)
+        assertTrue(com.example.data.model.DashboardTileId.VITALS_HRV !in withHrv.availableTilesToAdd)
+
+        // Remove tile
+        val withoutSteps = withHrv.withTileRemoved(com.example.data.model.DashboardTileId.STEPS)
+        assertTrue(com.example.data.model.DashboardTileId.STEPS !in withoutSteps.activeTiles)
+        assertTrue(com.example.data.model.DashboardTileId.STEPS in withoutSteps.availableTilesToAdd)
+
+        // Prevent removing the last remaining tile
+        val singleTileConfig = com.example.data.model.TodayDashboardConfig(
+            activeTiles = listOf(com.example.data.model.DashboardTileId.READINESS_RINGS)
+        )
+        assertEquals(1, singleTileConfig.withTileRemoved(com.example.data.model.DashboardTileId.READINESS_RINGS).activeTiles.size)
+
+        // Reorder tile
+        val moved = defaultConfig.withTileMoved(0, 2)
+        assertEquals(com.example.data.model.DashboardTileId.STEPS, moved.activeTiles[0])
+        assertEquals(com.example.data.model.DashboardTileId.READINESS_RINGS, moved.activeTiles[2])
+
+        // Row pairing: consecutive SMALL tiles pair into 2-column rows; LARGE tiles stand alone
+        val rows = defaultConfig.gridRows
+        assertTrue(rows.first() is com.example.data.model.DashboardGridRow.LargeTile)
+        val secondRow = rows[1] as com.example.data.model.DashboardGridRow.SmallPair
+        assertEquals(com.example.data.model.DashboardTileId.STEPS, secondRow.left)
+        assertEquals(com.example.data.model.DashboardTileId.CAL_BURNED, secondRow.right)
+
+        // Persistence encode / decode round-trip
+        val encoded = com.example.data.model.TodayDashboardConfig.encodeTileKeys(withoutSteps.activeTiles)
+        val decoded = com.example.data.model.TodayDashboardConfig.decodeTileKeys(encoded)
+        assertEquals(withoutSteps.activeTiles, decoded)
     }
 }

@@ -16,6 +16,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -28,19 +29,21 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.model.MetricType
 import com.example.ui.VerveViewModel
 import com.example.ui.navigation.Screen
 import com.example.ui.screens.ActivityTrackerScreen
 import com.example.ui.screens.AiCoachScreen
 import com.example.ui.screens.HealthDataInspectorScreen
+import com.example.ui.screens.MetricDetailScreen
 import com.example.ui.screens.OnboardingScreen
+import com.example.ui.screens.PostWorkoutSummaryScreen
 import com.example.ui.screens.RecoveryDetailScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SleepDetailScreen
 import com.example.ui.screens.StrainDetailScreen
 import com.example.ui.screens.TodayScreen
 import com.example.ui.screens.TrendsScreen
-import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.RecoveryGreen
 import com.example.ui.theme.SleepCyan
@@ -61,8 +64,21 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun VerveApp(viewModel: VerveViewModel = viewModel()) {
-    var currentScreen by remember { mutableStateOf<Screen>(Screen.Today) }
+    val userProfile by viewModel.userProfile.collectAsState()
+    var currentScreen by remember {
+        mutableStateOf<Screen>(
+            if (userProfile.hasCompletedOnboarding) Screen.Today else Screen.Onboarding
+        )
+    }
+    var previousScreen by remember { mutableStateOf<Screen>(Screen.Today) }
     var coachInitialPrompt by remember { mutableStateOf<String?>(null) }
+
+    val openMetricDetail: (MetricType) -> Unit = { metricType ->
+        if (currentScreen !is Screen.MetricDetail) {
+            previousScreen = currentScreen
+        }
+        currentScreen = Screen.MetricDetail(metricType)
+    }
 
     // Refresh Health Connect permissions and sync whenever returning from system settings
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -85,9 +101,18 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
     }
 
     // Back handling for sub-screens
-    if (currentScreen != Screen.Today) {
+    if (currentScreen != Screen.Today && currentScreen != Screen.Onboarding) {
         BackHandler {
-            currentScreen = Screen.Today
+            currentScreen = when (currentScreen) {
+                is Screen.MetricDetail -> previousScreen
+                is Screen.PostWorkoutSummary -> Screen.Strain
+                Screen.HealthInspector -> Screen.Settings
+                else -> Screen.Today
+            }
+        }
+    } else if (currentScreen == Screen.Onboarding && userProfile.hasCompletedOnboarding) {
+        BackHandler {
+            currentScreen = previousScreen
         }
     }
 
@@ -147,12 +172,14 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
     ) { innerPadding ->
         val contentModifier = Modifier.padding(innerPadding)
 
-        when (currentScreen) {
+        when (val screen = currentScreen) {
             Screen.Today -> TodayScreen(
                 viewModel = viewModel,
                 onNavigate = { destination ->
+                    previousScreen = Screen.Today
                     currentScreen = destination
                 },
+                onOpenMetricDetail = openMetricDetail,
                 modifier = contentModifier
             )
 
@@ -163,6 +190,7 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
                     coachInitialPrompt = prompt
                     currentScreen = Screen.Coach
                 },
+                onOpenMetricDetail = openMetricDetail,
                 modifier = contentModifier
             )
 
@@ -173,7 +201,17 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
                     coachInitialPrompt = prompt
                     currentScreen = Screen.Coach
                 },
-                onStartActivity = { currentScreen = Screen.TrackActivity },
+                onStartActivity = {
+                    previousScreen = Screen.Strain
+                    currentScreen = Screen.TrackActivity
+                },
+                onOpenMetricDetail = openMetricDetail,
+                onOpenWorkoutSummary = { workout ->
+                    viewModel.openSavedWorkoutSummary(workout) {
+                        previousScreen = Screen.Strain
+                        currentScreen = Screen.PostWorkoutSummary(workout.id)
+                    }
+                },
                 modifier = contentModifier
             )
 
@@ -184,6 +222,7 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
                     coachInitialPrompt = prompt
                     currentScreen = Screen.Coach
                 },
+                onOpenMetricDetail = openMetricDetail,
                 modifier = contentModifier
             )
 
@@ -202,27 +241,56 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
             Screen.Settings -> SettingsScreen(
                 viewModel = viewModel,
                 onNavigateBack = { currentScreen = Screen.Today },
-                onOpenOnboarding = { currentScreen = Screen.Onboarding },
-                onOpenHealthInspector = { currentScreen = Screen.HealthInspector },
+                onOpenOnboarding = {
+                    previousScreen = Screen.Settings
+                    currentScreen = Screen.Onboarding
+                },
+                onOpenHealthInspector = {
+                    previousScreen = Screen.Settings
+                    currentScreen = Screen.HealthInspector
+                },
                 modifier = contentModifier
             )
 
             Screen.Onboarding -> OnboardingScreen(
                 viewModel = viewModel,
-                onCompleteOnboarding = { currentScreen = Screen.Today },
+                onCompleteOnboarding = {
+                    currentScreen = if (previousScreen == Screen.Settings) Screen.Settings else Screen.Today
+                },
                 modifier = contentModifier
             )
 
             Screen.TrackActivity -> ActivityTrackerScreen(
                 viewModel = viewModel,
-                onNavigateBack = { currentScreen = Screen.Today },
-                onWorkoutSaved = { currentScreen = Screen.Strain },
+                onNavigateBack = {
+                    currentScreen = if (previousScreen == Screen.Strain) Screen.Strain else Screen.Today
+                },
+                onWorkoutSaved = { workoutId ->
+                    currentScreen = Screen.PostWorkoutSummary(workoutId)
+                },
                 modifier = contentModifier
             )
 
             Screen.HealthInspector -> HealthDataInspectorScreen(
                 viewModel = viewModel,
                 onNavigateBack = { currentScreen = Screen.Settings },
+                modifier = contentModifier
+            )
+
+            is Screen.MetricDetail -> MetricDetailScreen(
+                metricType = screen.metricType,
+                viewModel = viewModel,
+                onNavigateBack = { currentScreen = previousScreen },
+                modifier = contentModifier
+            )
+
+            is Screen.PostWorkoutSummary -> PostWorkoutSummaryScreen(
+                viewModel = viewModel,
+                onDone = { currentScreen = Screen.Strain },
+                onAskAiCoach = { prompt ->
+                    coachInitialPrompt = prompt
+                    currentScreen = Screen.Coach
+                },
                 modifier = contentModifier
             )
         }

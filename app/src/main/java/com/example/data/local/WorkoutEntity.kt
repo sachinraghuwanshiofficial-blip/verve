@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.PrimaryKey
 import com.example.data.model.HeartRateZoneDistribution
 import com.example.data.model.WorkoutSession
+import com.example.data.model.WorkoutSplitsSerializer
 import java.time.Instant
 import java.time.LocalDate
 
@@ -29,7 +30,9 @@ data class WorkoutEntity(
     val z2Minutes: Int,
     val z3Minutes: Int,
     val z4Minutes: Int,
-    val z5Minutes: Int
+    val z5Minutes: Int,
+    val elevationGainMeters: Double = 0.0,
+    val splitsJson: String = ""
 ) {
     fun toDomain(): WorkoutSession = WorkoutSession(
         id = id,
@@ -52,7 +55,9 @@ data class WorkoutEntity(
             zone3Minutes = z3Minutes,
             zone4Minutes = z4Minutes,
             zone5Minutes = z5Minutes
-        )
+        ),
+        elevationGainMeters = elevationGainMeters,
+        splits = WorkoutSplitsSerializer.decode(splitsJson)
     )
 
     companion object {
@@ -76,7 +81,9 @@ data class WorkoutEntity(
             z2Minutes = domain.zoneDistribution.zone2Minutes,
             z3Minutes = domain.zoneDistribution.zone3Minutes,
             z4Minutes = domain.zoneDistribution.zone4Minutes,
-            z5Minutes = domain.zoneDistribution.zone5Minutes
+            z5Minutes = domain.zoneDistribution.zone5Minutes,
+            elevationGainMeters = domain.elevationGainMeters,
+            splitsJson = WorkoutSplitsSerializer.encode(domain.splits)
         )
     }
 }

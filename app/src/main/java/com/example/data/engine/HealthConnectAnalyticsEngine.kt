@@ -137,7 +137,8 @@ data class VerveAnalyticsSnapshot(
     val sleepConsistency: SleepConsistencySummary,
     val cardioAcwr: CardioLoadAcwrSummary,
     val optionalBiometrics: OptionalBiometricsSnapshot = OptionalBiometricsSnapshot(),
-    val isSampleSeeded: Boolean = false
+    val isSampleSeeded: Boolean = false,
+    val todayHrSamples: List<Pair<Instant, Int>> = emptyList()
 )
 
 /**
@@ -157,7 +158,10 @@ object HealthConnectAnalyticsEngine {
      * - HRV: 46.4 ms, RHR: 56 bpm, RR: 14.6 brpm, SpO2: 98.0%
      * - Activity: 8,420 steps, 6.38 km, 485 active kcal, 2,190 total kcal
      */
-    fun generateVerifiedPreviewBundle(date: LocalDate = LocalDate.now()): SeededPreviewBundle {
+    fun generateVerifiedPreviewBundle(
+        date: LocalDate = LocalDate.now(),
+        maxHeartRate: Int = 188
+    ): SeededPreviewBundle {
         val zone = ZoneId.systemDefault()
         val sleepEnd = date.atTime(6, 54).atZone(zone).toInstant()
         val sleepStart = sleepEnd.minus(462, ChronoUnit.MINUTES) // 23:12 previous night
@@ -274,7 +278,7 @@ object HealthConnectAnalyticsEngine {
             distanceKm = 5.15,
             activeCaloriesKcal = 342.0,
             restingHeartRate = 56,
-            maxHeartRate = 188,
+            maxHeartRate = maxHeartRate,
             sex = BiologicalSex.MALE
         )
 
@@ -462,7 +466,7 @@ object HealthConnectAnalyticsEngine {
         return listOf(
             VitalRadarMetric(
                 id = "hrv",
-                label = "HRV (rMSSD)",
+                label = "HRV",
                 currentValue = String.format(Locale.US, "%.1f", currentHrv),
                 unit = "ms",
                 baselineValue = "7d avg ${String.format(Locale.US, "%.1f", hrvBaseline)} ms",

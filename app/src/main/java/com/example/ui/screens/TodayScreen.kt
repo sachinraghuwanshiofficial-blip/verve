@@ -7,8 +7,10 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -31,21 +34,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DirectionsBike
 import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
-import androidx.compose.material.icons.filled.Air
+import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.Bedtime
-import androidx.compose.material.icons.filled.Bolt
-import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.HealthAndSafety
-import androidx.compose.material.icons.filled.LocalFireDepartment
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Route
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -58,8 +56,10 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -78,16 +78,29 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.health.connect.client.PermissionController
+import com.example.data.model.DailySummary
+import com.example.data.model.DashboardGridRow
+import com.example.data.model.DashboardTileId
+import com.example.data.model.DashboardViewDensity
+import com.example.data.model.MetricType
 import com.example.data.model.RecoveryState
 import com.example.ui.VerveViewModel
 import com.example.ui.components.ConcentricRingsIndicator
+import com.example.ui.components.EditFocusModalSheet
 import com.example.ui.components.EnergyBankChartCard
-import com.example.ui.components.HealthMonitorGridCard
-import com.example.ui.components.MetricCard
-import com.example.ui.components.OptionalHealthModulesCard
+import com.example.ui.components.InfoIconButton
+import com.example.ui.components.MetricInfoBottomSheet
+import com.example.ui.components.SleepConsistencyTileCard
+import com.example.ui.components.SleepSummaryHeroTileCard
+import com.example.ui.components.SmallMetricTileCard
 import com.example.ui.components.StressMovementTimelineCard
+import com.example.ui.components.WeeklyCardioLoadTileCard
 import com.example.ui.navigation.Screen
+import com.example.ui.theme.BevelBorder
 import com.example.ui.theme.BevelCanvas
+import com.example.ui.theme.BevelCard
+import com.example.ui.theme.BevelRecoveryEmerald
+import com.example.ui.theme.BevelSleepCyan
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
 import com.example.ui.theme.DarkSurfaceElevated
@@ -95,6 +108,7 @@ import com.example.ui.theme.RecoveryGreen
 import com.example.ui.theme.SleepCyan
 import com.example.ui.theme.StrainOrange
 import com.example.ui.theme.StrainRed
+import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.YellowModerate
 import java.time.format.DateTimeFormatter
 
@@ -102,19 +116,24 @@ import java.time.format.DateTimeFormatter
 fun TodayScreen(
     viewModel: VerveViewModel,
     onNavigate: (Screen) -> Unit,
+    onOpenMetricDetail: (MetricType) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val todaySummary by viewModel.todaySummary.collectAsState()
+    val recentSummaries by viewModel.recentSummaries.collectAsState()
     val isSyncing by viewModel.isSyncing.collectAsState()
     val workouts by viewModel.todayWorkouts.collectAsState()
     val hasPermissions by viewModel.hasPermissions.collectAsState()
-    val syncSummary by viewModel.syncSummary.collectAsState()
     val activeWorkout by viewModel.activeWorkoutState.collectAsState()
     val analytics by viewModel.analyticsSnapshot.collectAsState()
+    val userProfile by viewModel.userProfile.collectAsState()
+    val dashboardConfig by viewModel.dashboardConfig.collectAsState()
 
     var showUnavailableDialog by remember { mutableStateOf(false) }
     var showManualEntryDialog by remember { mutableStateOf(false) }
+    var showEditFocusSheet by remember { mutableStateOf(false) }
+    var activeInfoMetric by remember { mutableStateOf<MetricType?>(null) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = PermissionController.createRequestPermissionResultContract()
@@ -182,13 +201,15 @@ fun TodayScreen(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     IconButton(
-                        onClick = { showManualEntryDialog = true },
-                        modifier = Modifier.testTag("manual_entry_button")
+                        onClick = { showEditFocusSheet = true },
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("edit_focus_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Edit,
-                            contentDescription = "Log Wearable Stats",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            contentDescription = "Edit Focus",
+                            tint = BevelSleepCyan
                         )
                     }
                     IconButton(
@@ -196,7 +217,9 @@ fun TodayScreen(
                             viewModel.refreshData()
                             Toast.makeText(context, "Checking Health Connect for fresh data...", Toast.LENGTH_SHORT).show()
                         },
-                        modifier = Modifier.testTag("refresh_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("refresh_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Refresh,
@@ -207,7 +230,9 @@ fun TodayScreen(
                     }
                     IconButton(
                         onClick = { onNavigate(Screen.Settings) },
-                        modifier = Modifier.testTag("settings_button")
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .testTag("settings_button")
                     ) {
                         Icon(
                             imageVector = Icons.Default.Settings,
@@ -219,15 +244,16 @@ fun TodayScreen(
             }
         }
 
-        // 1b. Live Data Status Chip
+        // 1b. Live Data Status Badge + Log & Inspect Quick Actions
         item {
             val isLive = todaySummary?.isLiveHealthConnect == true
             val isConnected = isLive || hasPermissions
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(
@@ -243,7 +269,8 @@ fun TodayScreen(
                                 handleConnectClick()
                             }
                         }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .testTag("live_status_badge")
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Box(
                         modifier = Modifier
@@ -253,9 +280,32 @@ fun TodayScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isLive) "Live Wearable Data" else if (hasPermissions) "Google Health Connected • Tap to Sync" else "Sample Mode • Tap to Sync",
+                        text = if (isLive) "Live Wearable Data" else if (hasPermissions) "Google Health Connected" else "Sample Mode • Tap to Sync",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = if (isConnected) RecoveryGreen else YellowModerate
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(BevelCard)
+                        .clickable { showManualEntryDialog = true }
+                        .testTag("manual_entry_button")
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.AddCircleOutline,
+                        contentDescription = "Log Wearable Stats",
+                        tint = BevelRecoveryEmerald,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Text(
+                        text = "Log Stats",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                        color = BevelRecoveryEmerald
                     )
                 }
 
@@ -266,7 +316,7 @@ fun TodayScreen(
                         .background(SleepCyan.copy(alpha = 0.14f))
                         .clickable { onNavigate(Screen.HealthInspector) }
                         .testTag("inspect_health_data_chip")
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.HealthAndSafety,
@@ -276,7 +326,7 @@ fun TodayScreen(
                     )
                     Spacer(modifier = Modifier.width(5.dp))
                     Text(
-                        text = "Inspect Raw Data",
+                        text = "Raw Data",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = SleepCyan
                     )
@@ -353,121 +403,10 @@ fun TodayScreen(
             }
         }
 
-        // 2. Triple Rings Hero Dashboard
-        item {
-            val summary = todaySummary
-            if (summary != null) {
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    shape = RoundedCornerShape(24.dp),
-                    colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
-                    border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(DarkBorder))
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        ConcentricRingsIndicator(
-                            recoveryScore = summary.recoveryScore,
-                            recoveryState = summary.recoveryState,
-                            strainScore = summary.strainScore,
-                            sleepScore = summary.sleepScore
-                        )
-
-                        Spacer(modifier = Modifier.height(18.dp))
-
-                        // Target Strain Progress (safe calculation)
-                        val safeTargetMax = if (summary.targetStrainMax <= 0.0 || summary.targetStrainMax.isNaN()) 14.0f else summary.targetStrainMax.toFloat()
-                        val rawProgress = summary.strainScore.toFloat() / safeTargetMax
-                        val strainProgress = if (rawProgress.isNaN() || rawProgress < 0f) 0f else rawProgress.coerceIn(0f, 1f)
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(DarkSurfaceElevated)
-                                .padding(14.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(
-                                        imageVector = Icons.Default.Speed,
-                                        contentDescription = "Target Strain",
-                                        tint = StrainOrange,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Target Strain",
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                                Text(
-                                    text = "${summary.targetStrainMin} - ${summary.targetStrainMax}",
-                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = StrainOrange
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { strainProgress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(8.dp)
-                                    .clip(RoundedCornerShape(4.dp)),
-                                color = StrainOrange,
-                                trackColor = DarkBorder
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = "Current Strain: ${summary.strainScore} / 21.0 (${(strainProgress * 100).toInt()}% of target reached)",
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-
-                        Spacer(modifier = Modifier.height(14.dp))
-
-                        // Ring Legend Chips
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceEvenly
-                        ) {
-                            LegendChip(
-                                label = "Recovery",
-                                value = "${summary.recoveryScore}%",
-                                color = when (summary.recoveryState) {
-                                    RecoveryState.GREEN -> RecoveryGreen
-                                    RecoveryState.YELLOW -> YellowModerate
-                                    RecoveryState.RED -> StrainRed
-                                },
-                                onClick = { onNavigate(Screen.Recovery) }
-                            )
-                            LegendChip(
-                                label = "Strain",
-                                value = "${summary.strainScore}",
-                                color = StrainOrange,
-                                onClick = { onNavigate(Screen.Strain) }
-                            )
-                            LegendChip(
-                                label = "Sleep",
-                                value = "${summary.sleepScore}%",
-                                color = SleepCyan,
-                                onClick = { onNavigate(Screen.Sleep) }
-                            )
-                        }
-                    }
-                }
-            } else {
+        // 2. Modular Customizable Dashboard Grid (Small Half-Width Tiles + Large/Hero Tiles)
+        val summarySnapshot = todaySummary
+        if (summarySnapshot == null) {
+            item {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -477,34 +416,123 @@ fun TodayScreen(
                     CircularProgressIndicator(color = RecoveryGreen)
                 }
             }
-        }
+        } else {
+            items(
+                items = dashboardConfig.gridRows,
+                key = { row ->
+                    when (row) {
+                        is DashboardGridRow.LargeTile -> "large_${row.tile.key}"
+                        is DashboardGridRow.SmallPair -> "pair_${row.left.key}_${row.right?.key ?: "none"}"
+                    }
+                }
+            ) { gridRow ->
+                when (gridRow) {
+                    is DashboardGridRow.SmallPair -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            SmallMetricTileCard(
+                                tile = gridRow.left,
+                                summary = summarySnapshot,
+                                recentSummaries = recentSummaries,
+                                userProfile = userProfile,
+                                density = dashboardConfig.viewDensity,
+                                onTileClick = { onOpenMetricDetail(gridRow.left.metricType) },
+                                onInfoClick = { activeInfoMetric = gridRow.left.metricType },
+                                modifier = Modifier.weight(1f)
+                            )
+                            val rightTile = gridRow.right
+                            if (rightTile != null) {
+                                SmallMetricTileCard(
+                                    tile = rightTile,
+                                    summary = summarySnapshot,
+                                    recentSummaries = recentSummaries,
+                                    userProfile = userProfile,
+                                    density = dashboardConfig.viewDensity,
+                                    onTileClick = { onOpenMetricDetail(rightTile.metricType) },
+                                    onInfoClick = { activeInfoMetric = rightTile.metricType },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
 
-        // 2b. Bevel Command Center: Real-Time Energy Bank, Health Monitor Radar & Stress Timeline
-        item {
-            Spacer(modifier = Modifier.height(14.dp))
-            EnergyBankChartCard(
-                points = analytics.energyTrajectory,
-                workoutMarkers = analytics.workoutMarkers,
-                currentEnergyPercent = analytics.currentEnergyPercent,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-        }
+                    is DashboardGridRow.LargeTile -> {
+                        when (gridRow.tile) {
+                            DashboardTileId.READINESS_RINGS -> {
+                                ReadinessRingsHeroCard(
+                                    summary = summarySnapshot,
+                                    density = dashboardConfig.viewDensity,
+                                    onNavigate = onNavigate,
+                                    onOpenMetricDetail = onOpenMetricDetail,
+                                    onInfoClick = { activeInfoMetric = it },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
 
-        item {
-            Spacer(modifier = Modifier.height(14.dp))
-            HealthMonitorGridCard(
-                vitals = analytics.healthMonitorVitals,
-                onTileClick = { onNavigate(Screen.Recovery) },
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
-        }
+                            DashboardTileId.WEEKLY_CARDIO_LOAD -> {
+                                WeeklyCardioLoadTileCard(
+                                    summary = summarySnapshot,
+                                    analytics = analytics,
+                                    density = dashboardConfig.viewDensity,
+                                    onTileClick = { onOpenMetricDetail(MetricType.CARDIO_LOAD) },
+                                    onInfoClick = { activeInfoMetric = MetricType.CARDIO_LOAD },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
 
-        item {
-            Spacer(modifier = Modifier.height(14.dp))
-            StressMovementTimelineCard(
-                breakdown = analytics.stressBreakdown,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
+                            DashboardTileId.ENERGY_BANK -> {
+                                EnergyBankChartCard(
+                                    points = analytics.energyTrajectory,
+                                    workoutMarkers = analytics.workoutMarkers,
+                                    currentEnergyPercent = analytics.currentEnergyPercent,
+                                    onCardClick = { onOpenMetricDetail(MetricType.ENERGY_BANK) },
+                                    onInfoClick = { activeInfoMetric = MetricType.ENERGY_BANK },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+
+                            DashboardTileId.SLEEP_SUMMARY -> {
+                                SleepSummaryHeroTileCard(
+                                    summary = summarySnapshot,
+                                    density = dashboardConfig.viewDensity,
+                                    onTileClick = { onOpenMetricDetail(MetricType.SLEEP_PERFORMANCE) },
+                                    onInfoClick = { activeInfoMetric = MetricType.SLEEP_PERFORMANCE },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+
+                            DashboardTileId.STRESS_MOVEMENT -> {
+                                StressMovementTimelineCard(
+                                    breakdown = analytics.stressBreakdown,
+                                    onCardClick = { onOpenMetricDetail(MetricType.STRESS_MOVEMENT) },
+                                    onInfoClick = { activeInfoMetric = MetricType.STRESS_MOVEMENT },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+
+                            DashboardTileId.SLEEP_CONSISTENCY -> {
+                                SleepConsistencyTileCard(
+                                    analytics = analytics,
+                                    density = dashboardConfig.viewDensity,
+                                    onTileClick = { onOpenMetricDetail(MetricType.SLEEP_CONSISTENCY) },
+                                    onInfoClick = { activeInfoMetric = MetricType.SLEEP_CONSISTENCY },
+                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                )
+                            }
+
+                            else -> Unit
+                        }
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+                }
+            }
         }
 
         // 3. AI Coach Morning Briefing Chip
@@ -696,183 +724,6 @@ fun TodayScreen(
             }
         }
 
-        // 4. Quick Vitals Grid
-        item {
-            val summary = todaySummary
-            if (summary != null) {
-                Spacer(modifier = Modifier.height(16.dp))
-                Text(
-                    text = "KEY BIOMETRICS",
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 1.2.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 6.dp)
-                )
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    val hrvDelta = (summary.hrvRmssd - summary.hrvBaselineMean).toInt()
-                    MetricCard(
-                        title = "Overnight HRV",
-                        value = "${summary.hrvRmssd.toInt()}",
-                        unit = "ms",
-                        icon = Icons.Default.Favorite,
-                        iconTint = RecoveryGreen,
-                        deltaText = if (hrvDelta >= 0) "+$hrvDelta ms" else "$hrvDelta ms",
-                        isDeltaPositive = hrvDelta >= 0,
-                        onClick = { onNavigate(Screen.Recovery) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    val rhrDelta = (summary.restingHeartRate - summary.rhrBaselineMean).toInt()
-                    MetricCard(
-                        title = "Resting HR",
-                        value = "${summary.restingHeartRate}",
-                        unit = "bpm",
-                        icon = Icons.Default.Speed,
-                        iconTint = StrainRed,
-                        deltaText = if (rhrDelta <= 0) "$rhrDelta bpm" else "+$rhrDelta bpm",
-                        isDeltaPositive = rhrDelta <= 0,
-                        onClick = { onNavigate(Screen.Recovery) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    MetricCard(
-                        title = "Sleep Duration",
-                        value = "${summary.totalSleepMinutes / 60}h ${summary.totalSleepMinutes % 60}m",
-                        unit = "",
-                        icon = Icons.Default.Bedtime,
-                        iconTint = SleepCyan,
-                        deltaText = if (summary.sleepDebtMinutes > 0) "${summary.sleepDebtMinutes}m debt" else "Optimal",
-                        isDeltaPositive = summary.sleepDebtMinutes == 0,
-                        onClick = { onNavigate(Screen.Sleep) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    val hasRr = summary.respiratoryRate > 0.0
-                    MetricCard(
-                        title = "Respiratory Rate",
-                        value = if (hasRr) "${summary.respiratoryRate}" else "--",
-                        unit = if (hasRr) "brpm" else "",
-                        icon = Icons.Default.Air,
-                        iconTint = Color(0xFF38BDF8),
-                        deltaText = when {
-                            !hasRr -> "No HC rec"
-                            summary.respiratoryRate > 15.5 -> "Elevated"
-                            else -> "Stable"
-                        },
-                        isDeltaPositive = !hasRr || summary.respiratoryRate <= 15.5,
-                        onClick = { onNavigate(Screen.Recovery) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    MetricCard(
-                        title = "Daily Steps",
-                        value = "%,d".format(summary.steps),
-                        unit = "steps",
-                        icon = Icons.AutoMirrored.Filled.DirectionsWalk,
-                        iconTint = YellowModerate,
-                        deltaText = "${String.format(java.util.Locale.US, "%.1f", summary.distanceKm)} km",
-                        isDeltaPositive = true,
-                        onClick = { onNavigate(Screen.Strain) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    MetricCard(
-                        title = "Distance",
-                        value = String.format(java.util.Locale.US, "%.2f", summary.distanceKm),
-                        unit = "km",
-                        icon = Icons.Default.Route,
-                        iconTint = SleepCyan,
-                        deltaText = if (summary.distanceKm >= 5.0) "Goal Met" else "Active",
-                        isDeltaPositive = true,
-                        onClick = { onNavigate(Screen.Strain) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    MetricCard(
-                        title = "Calories Burned",
-                        value = "%,d".format(summary.activeCalories),
-                        unit = "kcal",
-                        icon = Icons.Default.LocalFireDepartment,
-                        iconTint = StrainOrange,
-                        deltaText = "%,d tot".format(summary.totalCalories),
-                        isDeltaPositive = true,
-                        onClick = { onNavigate(Screen.Strain) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    val loadStatus = when {
-                        summary.cardioLoad < summary.targetCardioLoadMin -> "Recovering"
-                        summary.cardioLoad <= summary.targetCardioLoadMax -> "Optimal"
-                        else -> "High Load"
-                    }
-                    MetricCard(
-                        title = "Cardio Load",
-                        value = String.format(java.util.Locale.US, "%.1f", summary.cardioLoad),
-                        unit = "load",
-                        icon = Icons.Default.Bolt,
-                        iconTint = StrainOrange,
-                        deltaText = loadStatus,
-                        isDeltaPositive = summary.cardioLoad <= summary.targetCardioLoadMax,
-                        onClick = { onNavigate(Screen.Strain) },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                ) {
-                    val hasSpo2 = summary.spo2 > 0.0
-                    MetricCard(
-                        title = "Blood Oxygen",
-                        value = if (hasSpo2) "${summary.spo2}" else "--",
-                        unit = if (hasSpo2) "%" else "",
-                        icon = Icons.Default.Favorite,
-                        iconTint = Color(0xFFEC4899),
-                        deltaText = if (hasSpo2) "Optimal" else "No HC rec",
-                        isDeltaPositive = true,
-                        onClick = { onNavigate(Screen.Recovery) },
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Spacer(modifier = Modifier.weight(1f))
-                }
-            }
-        }
 
         // 5. Today's Workouts Section
         item {
@@ -958,14 +809,52 @@ fun TodayScreen(
             }
         }
 
-        // 6. Future-Ready Optional Health Connect Sensors Adapter
+        // Bottom Edit Focus Shortcut
         item {
-            Spacer(modifier = Modifier.height(14.dp))
-            OptionalHealthModulesCard(
-                optional = analytics.optionalBiometrics,
-                modifier = Modifier.padding(horizontal = 16.dp)
-            )
+            Spacer(modifier = Modifier.height(16.dp))
+            OutlinedButton(
+                onClick = { showEditFocusSheet = true },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .testTag("footer_edit_focus_button"),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, BevelBorder)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tune,
+                    contentDescription = "Edit Focus",
+                    tint = BevelSleepCyan,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Customize Today Focus (${dashboardConfig.viewDensity.label})",
+                    color = BevelSleepCyan,
+                    fontWeight = FontWeight.Bold
+                )
+            }
         }
+    }
+
+    if (showEditFocusSheet) {
+        EditFocusModalSheet(
+            config = dashboardConfig,
+            onSetDensity = { viewModel.setDashboardViewDensity(it) },
+            onAddTile = { viewModel.addDashboardTile(it) },
+            onRemoveTile = { viewModel.removeDashboardTile(it) },
+            onMoveTile = { from, to -> viewModel.moveDashboardTile(from, to) },
+            onResetDefaults = { viewModel.resetDashboardDefaults() },
+            onDismiss = { showEditFocusSheet = false }
+        )
+    }
+
+    activeInfoMetric?.let { metricType ->
+        MetricInfoBottomSheet(
+            info = viewModel.buildMetricInfo(metricType),
+            onDismiss = { activeInfoMetric = null },
+            onOpenTrendDetail = { onOpenMetricDetail(metricType) }
+        )
     }
 
     // Health Connect Not Available or Provider Update Required Dialog
@@ -1183,5 +1072,179 @@ private fun QuickSportChip(
             style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
             color = MaterialTheme.colorScheme.onSurface
         )
+    }
+}
+
+@Composable
+private fun ReadinessRingsHeroCard(
+    summary: DailySummary,
+    density: DashboardViewDensity,
+    onNavigate: (Screen) -> Unit,
+    onOpenMetricDetail: (MetricType) -> Unit,
+    onInfoClick: (MetricType) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Card(
+        modifier = modifier
+            .fillMaxWidth()
+            .clickable { onOpenMetricDetail(MetricType.RECOVERY) }
+            .testTag("today_tile_readiness_rings"),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
+        border = BorderStroke(1.dp, DarkBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(20.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Daily Readiness Rings",
+                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                InfoIconButton(
+                    onClick = { onInfoClick(MetricType.RECOVERY) },
+                    contentDescription = "Info about Daily Readiness",
+                    testTag = "info_button_today_recovery"
+                )
+            }
+
+            ConcentricRingsIndicator(
+                recoveryScore = summary.recoveryScore,
+                recoveryState = summary.recoveryState,
+                strainScore = summary.strainScore,
+                sleepScore = summary.sleepScore
+            )
+
+            Spacer(modifier = Modifier.height(18.dp))
+
+            val safeTargetMax = if (summary.targetStrainMax <= 0.0 || summary.targetStrainMax.isNaN()) 14.0f else summary.targetStrainMax.toFloat()
+            val rawProgress = summary.strainScore.toFloat() / safeTargetMax
+            val strainProgress = if (rawProgress.isNaN() || rawProgress < 0f) 0f else rawProgress.coerceIn(0f, 1f)
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(DarkSurfaceElevated)
+                    .clickable { onOpenMetricDetail(MetricType.STRAIN) }
+                    .padding(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = Icons.Default.Speed,
+                            contentDescription = "Target Strain",
+                            tint = StrainOrange,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Target Strain",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "${summary.targetStrainMin} - ${summary.targetStrainMax}",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                            color = StrainOrange
+                        )
+                        InfoIconButton(
+                            onClick = { onInfoClick(MetricType.STRAIN) },
+                            contentDescription = "Info about Target Strain",
+                            testTag = "info_button_today_strain"
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { strainProgress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp)),
+                    color = StrainOrange,
+                    trackColor = DarkBorder
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Current Strain: ${summary.strainScore} / 21.0 (${(strainProgress * 100).toInt()}% of target reached)",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (density == DashboardViewDensity.EXPANDED) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(DarkSurfaceElevated)
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column {
+                        Text("Overnight HRV", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text(
+                            text = "${String.format(java.util.Locale.US, "%.1f", summary.hrvRmssd)} ms",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                            color = RecoveryGreen
+                        )
+                    }
+                    Column(horizontalAlignment = Alignment.End) {
+                        Text("Resting HR", style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+                        Text(
+                            text = "${summary.restingHeartRate} bpm",
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                            color = SleepCyan
+                        )
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly
+            ) {
+                LegendChip(
+                    label = "Recovery",
+                    value = "${summary.recoveryScore}%",
+                    color = when (summary.recoveryState) {
+                        RecoveryState.GREEN -> RecoveryGreen
+                        RecoveryState.YELLOW -> YellowModerate
+                        RecoveryState.RED -> StrainRed
+                    },
+                    onClick = { onNavigate(Screen.Recovery) }
+                )
+                LegendChip(
+                    label = "Strain",
+                    value = "${summary.strainScore}",
+                    color = StrainOrange,
+                    onClick = { onNavigate(Screen.Strain) }
+                )
+                LegendChip(
+                    label = "Sleep",
+                    value = "${summary.sleepScore}%",
+                    color = SleepCyan,
+                    onClick = { onNavigate(Screen.Sleep) }
+                )
+            }
+        }
     }
 }

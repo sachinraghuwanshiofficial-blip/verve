@@ -140,6 +140,82 @@ fun SettingsScreen(
             }
         }
 
+        // Personal Profile & Calculated Physiological Baselines Card
+        item {
+            val heightStr = if (userProfile.preferImperialHeight) {
+                val totalInches = kotlin.math.round(userProfile.heightCm / 2.54).toInt()
+                "${totalInches / 12}' ${totalInches % 12}\""
+            } else {
+                "${userProfile.heightCm.toInt()} cm"
+            }
+            val weightStr = if (userProfile.preferImperialWeight) {
+                "${kotlin.math.round(userProfile.weightKg * 2.20462).toInt()} lbs"
+            } else {
+                String.format(java.util.Locale.US, "%.1f kg", userProfile.weightKg)
+            }
+            val sleepNeedMins = userProfile.referenceNorms.sleepNeedMinutes
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .testTag("settings_profile_card"),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(containerColor = DarkSurfaceCard),
+                border = CardDefaults.outlinedCardBorder().copy(brush = androidx.compose.ui.graphics.SolidColor(DarkBorder))
+            ) {
+                Column(modifier = Modifier.padding(20.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = "Personal Profile & Baselines",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${userProfile.safeAge} yrs • ${userProfile.biologicalSex.label} • $heightStr • $weightStr",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(DarkSurfaceElevated)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            text = "Goal: ${userProfile.primaryGoal.label}  •  Max HR ${userProfile.estimatedMaxHeartRate} bpm  •  BMR ${userProfile.bmrKcal} kcal  •  Active Target ${userProfile.dailyActiveCalorieTarget} kcal  •  Sleep Need ${sleepNeedMins / 60}h ${sleepNeedMins % 60}m",
+                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 18.sp),
+                            color = RecoveryGreen
+                        )
+                    }
+
+                    if (onOpenOnboarding != null) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        OutlinedButton(
+                            onClick = onOpenOnboarding,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("edit_profile_button")
+                        ) {
+                            Icon(imageVector = Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Edit Personal Profile & Goals")
+                        }
+                    }
+                }
+            }
+        }
+
         // Live Data Source & Health Connect Integration Card
         item {
             val isLive = todaySummary?.isLiveHealthConnect == true

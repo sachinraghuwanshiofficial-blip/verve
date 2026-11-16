@@ -3,7 +3,8 @@ package com.example.ui.components
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,6 +65,7 @@ import com.example.data.engine.TrainingStatus
 import com.example.data.engine.VitalBaselineStatus
 import com.example.data.engine.VitalRadarMetric
 import com.example.data.engine.WorkoutWindowMarker
+import com.example.data.model.MetricType
 import com.example.ui.theme.BevelBorder
 import com.example.ui.theme.BevelCard
 import com.example.ui.theme.BevelCardInner
@@ -87,6 +89,8 @@ fun EnergyBankChartCard(
     points: List<EnergyBankPoint>,
     workoutMarkers: List<WorkoutWindowMarker>,
     currentEnergyPercent: Int,
+    onCardClick: (() -> Unit)? = null,
+    onInfoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var selectedIdx by remember(points) { mutableStateOf(points.lastIndex.coerceAtLeast(0)) }
@@ -95,6 +99,7 @@ fun EnergyBankChartCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (onCardClick != null) Modifier.clickable(onClick = onCardClick) else Modifier)
             .testTag("energy_bank_card"),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = BevelCard),
@@ -106,7 +111,10 @@ fun EnergyBankChartCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
                     Icon(
                         imageVector = Icons.Default.BatteryChargingFull,
                         contentDescription = "Energy Bank",
@@ -133,26 +141,35 @@ fun EnergyBankChartCard(
                     }
                 }
 
-                val displayPct = selectedPoint?.energyPercent ?: currentEnergyPercent
-                val badgeColor = when {
-                    displayPct >= 60 -> BevelRecoveryEmerald
-                    displayPct >= 30 -> BevelStrainAmber
-                    else -> BevelStressRose
-                }
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = badgeColor.copy(alpha = 0.16f),
-                    border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f))
-                ) {
-                    Text(
-                        text = "$displayPct%",
-                        style = MaterialTheme.typography.titleSmall.copy(
-                            fontWeight = FontWeight.ExtraBold,
-                            fontFeatureSettings = "tnum"
-                        ),
-                        color = badgeColor,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val displayPct = selectedPoint?.energyPercent ?: currentEnergyPercent
+                    val badgeColor = when {
+                        displayPct >= 60 -> BevelRecoveryEmerald
+                        displayPct >= 30 -> BevelStrainAmber
+                        else -> BevelStressRose
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = badgeColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, badgeColor.copy(alpha = 0.35f))
+                    ) {
+                        Text(
+                            text = "$displayPct%",
+                            style = MaterialTheme.typography.titleSmall.copy(
+                                fontWeight = FontWeight.ExtraBold,
+                                fontFeatureSettings = "tnum"
+                            ),
+                            color = badgeColor,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (onInfoClick != null) {
+                        InfoIconButton(
+                            onClick = onInfoClick,
+                            contentDescription = "Energy Bank Info",
+                            testTag = "info_button_energy_bank"
+                        )
+                    }
                 }
             }
 
@@ -164,9 +181,10 @@ fun EnergyBankChartCard(
                         .fillMaxWidth()
                         .height(112.dp)
                         .pointerInput(points) {
-                            detectTapGestures { offset ->
+                            detectHorizontalDragGestures { change, _ ->
+                                change.consume()
                                 if (size.width > 0 && points.isNotEmpty()) {
-                                    val ratio = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                    val ratio = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                                     selectedIdx = (ratio * (points.size - 1)).roundToInt().coerceIn(0, points.lastIndex)
                                 }
                             }
@@ -301,9 +319,15 @@ fun EnergyBankChartCard(
 @Composable
 fun HealthMonitorGridCard(
     vitals: List<VitalRadarMetric>,
-    onTileClick: () -> Unit = {},
+    onTileClick: (MetricType) -> Unit = {},
+    onTileInfoClick: ((MetricType) -> Unit)? = null,
+    visibleIds: Set<String>? = null,
     modifier: Modifier = Modifier
 ) {
+    val displayedVitals = remember(vitals, visibleIds) {
+        if (visibleIds == null) vitals else vitals.filter { it.id in visibleIds }
+    }
+
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -333,13 +357,13 @@ fun HealthMonitorGridCard(
                     )
                 }
 
-                val inRangeCount = vitals.count { it.status == VitalBaselineStatus.NORMAL }
+                val inRangeCount = displayedVitals.count { it.status == VitalBaselineStatus.NORMAL }
                 Surface(
                     shape = RoundedCornerShape(50),
                     color = BevelRecoveryEmerald.copy(alpha = 0.14f)
                 ) {
                     Text(
-                        text = "$inRangeCount/${vitals.size} In Range",
+                        text = "$inRangeCount/${displayedVitals.size} In Range",
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = BevelRecoveryEmerald,
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -349,8 +373,15 @@ fun HealthMonitorGridCard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            val row1 = vitals.take(2)
-            val row2 = vitals.drop(2).take(2)
+            val row1 = displayedVitals.take(2)
+            val row2 = displayedVitals.drop(2).take(2)
+
+            fun metricTypeForId(id: String): MetricType = when (id) {
+                "hrv" -> MetricType.HRV
+                "rhr" -> MetricType.RESTING_HR
+                "rr" -> MetricType.RESP_RATE
+                else -> MetricType.SPO2
+            }
 
             if (row1.isNotEmpty()) {
                 Row(
@@ -358,11 +389,16 @@ fun HealthMonitorGridCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     row1.forEach { metric ->
+                        val mType = metricTypeForId(metric.id)
                         VitalSparklineTile(
                             metric = metric,
-                            onClick = onTileClick,
+                            onClick = { onTileClick(mType) },
+                            onInfoClick = onTileInfoClick?.let { cb -> { cb(mType) } },
                             modifier = Modifier.weight(1f)
                         )
+                    }
+                    if (row1.size == 1) {
+                        Spacer(modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -373,9 +409,11 @@ fun HealthMonitorGridCard(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     row2.forEach { metric ->
+                        val mType = metricTypeForId(metric.id)
                         VitalSparklineTile(
                             metric = metric,
-                            onClick = onTileClick,
+                            onClick = { onTileClick(mType) },
+                            onInfoClick = onTileInfoClick?.let { cb -> { cb(mType) } },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -392,6 +430,7 @@ fun HealthMonitorGridCard(
 private fun VitalSparklineTile(
     metric: VitalRadarMetric,
     onClick: () -> Unit,
+    onInfoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val pillColor = when (metric.status) {
@@ -415,20 +454,30 @@ private fun VitalSparklineTile(
             ) {
                 Text(
                     text = metric.label,
-                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 11.sp),
+                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                     color = TextSecondary,
                     maxLines = 1
                 )
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = pillColor.copy(alpha = 0.16f)
-                ) {
-                    Text(
-                        text = metric.statusLabel,
-                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
-                        color = pillColor,
-                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = pillColor.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = metric.statusLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Bold),
+                            color = pillColor,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                        )
+                    }
+                    if (onInfoClick != null) {
+                        InfoIconButton(
+                            onClick = onInfoClick,
+                            contentDescription = "Info about ${metric.label}",
+                            testTag = "info_button_${metric.id}",
+                            modifier = Modifier.size(32.dp)
+                        )
+                    }
                 }
             }
 
@@ -502,11 +551,14 @@ private fun VitalSparklineTile(
 @Composable
 fun StressMovementTimelineCard(
     breakdown: DaytimeStressBreakdown,
+    onCardClick: (() -> Unit)? = null,
+    onInfoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (onCardClick != null) Modifier.clickable(onClick = onCardClick) else Modifier)
             .testTag("stress_movement_card"),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = BevelCard),
@@ -518,7 +570,7 @@ fun StressMovementTimelineCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = Icons.Default.Favorite,
                         contentDescription = "Daytime Stress Timeline",
@@ -532,11 +584,20 @@ fun StressMovementTimelineCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
-                Text(
-                    text = "24h (15m blocks)",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = TextTertiary
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "24h (15m)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = TextTertiary
+                    )
+                    if (onInfoClick != null) {
+                        InfoIconButton(
+                            onClick = onInfoClick,
+                            contentDescription = "Stress and Movement Info",
+                            testTag = "info_button_stress_movement"
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -658,6 +719,8 @@ private fun StressSummaryPill(
 @Composable
 fun SleepConsistencyCard(
     consistency: SleepConsistencySummary,
+    onCardClick: (() -> Unit)? = null,
+    onInfoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val alignmentColor = when {
@@ -670,6 +733,7 @@ fun SleepConsistencyCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (onCardClick != null) Modifier.clickable(onClick = onCardClick) else Modifier)
             .testTag("sleep_consistency_card"),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = BevelCard),
@@ -681,7 +745,7 @@ fun SleepConsistencyCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = Icons.Default.NightlightRound,
                         contentDescription = "7-Day Sleep Consistency",
@@ -696,16 +760,25 @@ fun SleepConsistencyCard(
                     )
                 }
 
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = alignmentColor.copy(alpha = 0.16f)
-                ) {
-                    Text(
-                        text = "${consistency.circadianAlignmentPercent}% Aligned",
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = alignmentColor,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = alignmentColor.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = "${consistency.circadianAlignmentPercent}% Aligned",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = alignmentColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (onInfoClick != null) {
+                        InfoIconButton(
+                            onClick = onInfoClick,
+                            contentDescription = "Sleep Consistency Info",
+                            testTag = "info_button_sleep_consistency"
+                        )
+                    }
                 }
             }
 
@@ -807,6 +880,8 @@ fun SleepConsistencyCard(
 @Composable
 fun TrainingStatusGaugeCard(
     acwr: CardioLoadAcwrSummary,
+    onCardClick: (() -> Unit)? = null,
+    onInfoClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val statusColor = when (acwr.status) {
@@ -819,6 +894,7 @@ fun TrainingStatusGaugeCard(
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .then(if (onCardClick != null) Modifier.clickable(onClick = onCardClick) else Modifier)
             .testTag("training_status_gauge_card"),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = BevelCard),
@@ -830,7 +906,7 @@ fun TrainingStatusGaugeCard(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
                     Icon(
                         imageVector = Icons.Default.Bolt,
                         contentDescription = "ACWR Training Status",
@@ -844,16 +920,25 @@ fun TrainingStatusGaugeCard(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                 }
-                Surface(
-                    shape = RoundedCornerShape(50),
-                    color = statusColor.copy(alpha = 0.16f)
-                ) {
-                    Text(
-                        text = acwr.status.label,
-                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
-                        color = statusColor,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = statusColor.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = acwr.status.label,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                            color = statusColor,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        )
+                    }
+                    if (onInfoClick != null) {
+                        InfoIconButton(
+                            onClick = onInfoClick,
+                            contentDescription = "Cardio Load ACWR Info",
+                            testTag = "info_button_acwr"
+                        )
+                    }
                 }
             }
 

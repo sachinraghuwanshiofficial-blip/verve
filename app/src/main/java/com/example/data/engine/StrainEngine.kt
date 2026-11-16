@@ -2,19 +2,71 @@ package com.example.data.engine
 
 import com.example.data.model.BiologicalSex
 import com.example.data.model.HeartRateZoneDistribution
+import java.time.Duration
+import java.time.Instant
 import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 object StrainEngine {
 
+    const val MAX_SAMPLE_DELTA_SECONDS = 300 // 5 minutes cap to prevent sparse gap inflation
+    const val NON_WORKOUT_SPIKE_THRESHOLD_BPM = 185
+
+    /**
+     * Converts raw timestamped HR samples into duration-weighted (bpm, dtSeconds) pairs:
+     * 1. Ignores isolated single-sample spikes (> 185 bpm) outside active ExerciseSessionRecord windows.
+     * 2. Caps time delta `dt` between consecutive samples at 5 minutes (300 seconds) so sparse
+     *    background gaps do not multiply into fake Zone 5 / inflated NEAT strain minutes.
+     */
+    fun computeWeightedHrSamples(
+        rawSamples: List<Pair<Instant, Int>>,
+        activeWorkoutWindows: List<Pair<Instant, Instant>> = emptyList()
+    ): List<Pair<Int, Int>> {
+        if (rawSamples.isEmpty()) return emptyList()
+        val sorted = rawSamples
+            .filter { it.second in 30..220 }
+            .sortedBy { it.first }
+        if (sorted.isEmpty()) return emptyList()
+
+        val filtered = ArrayList<Pair<Instant, Int>>(sorted.size)
+        for (i in sorted.indices) {
+            val (ts, bpm) = sorted[i]
+            val insideWorkout = activeWorkoutWindows.any { (wStart, wEnd) ->
+                !ts.isBefore(wStart) && !ts.isAfter(wEnd)
+            }
+            if (!insideWorkout && bpm > NON_WORKOUT_SPIKE_THRESHOLD_BPM) {
+                val prevSustainedHigh = i > 0 &&
+                    sorted[i - 1].second > 165 &&
+                    Duration.between(sorted[i - 1].first, ts).seconds <= 180
+                val nextSustainedHigh = i < sorted.lastIndex &&
+                    sorted[i + 1].second > 165 &&
+                    Duration.between(ts, sorted[i + 1].first).seconds <= 180
+                if (!prevSustainedHigh && !nextSustainedHigh) {
+                    // Isolated optical sensor spike outside a workout -> skip
+                    continue
+                }
+            }
+            filtered.add(ts to bpm)
+        }
+
+        if (filtered.isEmpty()) return emptyList()
+        val weighted = ArrayList<Pair<Int, Int>>(filtered.size)
+        for (i in filtered.indices) {
+            val dt = if (i < filtered.lastIndex) {
+                Duration.between(filtered[i].first, filtered[i + 1].first)
+                    .seconds.toInt()
+                    .coerceIn(1, MAX_SAMPLE_DELTA_SECONDS)
+            } else {
+                15
+            }
+            weighted.add(filtered[i].second to dt)
+        }
+        return weighted
+    }
+
     /**
      * Calculates Cardiovascular Strain (0.0 - 21.0) and TRIMP from heart rate samples.
-     *
-     * @param heartRateSamples List of (heartRate, durationSeconds) pairs throughout the day or workout
-     * @param restingHeartRate Baseline resting HR
-     * @param maxHeartRate Maximum heart rate (Tanaka formula or measured)
-     * @param sex Biological sex for blood lactate accumulation coefficient (k)
      */
     fun calculateStrain(
         heartRateSamples: List<Pair<Int, Int>>, // (HR in bpm, duration in seconds)
@@ -24,8 +76,14 @@ object StrainEngine {
         activeCalories: Double = 0.0,
         steps: Int = 0
     ): StrainResult {
-        val hrReserve = max(20, maxHeartRate - restingHeartRate).toDouble()
-        val k = if (sex == BiologicalSex.MALE) 1.92 else 1.67
+        val safeMaxHr = maxHeartRate.coerceIn(120, 215)
+        val safeRhr = restingHeartRate.coerceIn(38, 100)
+        val hrReserve = max(20, safeMaxHr - safeRhr).toDouble()
+        val k = when (sex) {
+            BiologicalSex.MALE -> 1.92
+            BiologicalSex.FEMALE -> 1.67
+            BiologicalSex.OTHER -> 1.80
+        }
 
         var sampleTrimp = 0.0
         var restSeconds = 0
@@ -36,8 +94,9 @@ object StrainEngine {
         var z5Seconds = 0
 
         for ((hr, durationSec) in heartRateSamples) {
-            val durationMinutes = durationSec / 60.0
-            val fractionHrr = ((hr - restingHeartRate) / hrReserve).coerceIn(0.0, 1.0)
+            val safeDuration = durationSec.coerceAtLeast(1)
+            val durationMinutes = safeDuration / 60.0
+            val fractionHrr = ((hr - safeRhr) / hrReserve).coerceIn(0.0, 1.0)
 
             // Banister TRIMP exponential accumulation for genuine cardiovascular effort (>= 25% HRR)
             if (fractionHrr >= 0.25) {
@@ -45,20 +104,19 @@ object StrainEngine {
                 sampleTrimp += trimpContribution
             }
 
-            // Categorize into standard 5 heart rate zones based on % of Max HR
-            val pctMaxHr = hr.toDouble() / maxHeartRate
+            // Categorize into standard 5 heart rate zones based on personalized % of Max HR
+            val pctMaxHr = hr.toDouble() / safeMaxHr
             when {
-                pctMaxHr >= 0.90 -> z5Seconds += durationSec
-                pctMaxHr >= 0.80 -> z4Seconds += durationSec
-                pctMaxHr >= 0.70 -> z3Seconds += durationSec
-                pctMaxHr >= 0.60 -> z2Seconds += durationSec
-                pctMaxHr >= 0.50 -> z1Seconds += durationSec
-                else -> restSeconds += durationSec
+                pctMaxHr >= 0.90 -> z5Seconds += safeDuration
+                pctMaxHr >= 0.80 -> z4Seconds += safeDuration
+                pctMaxHr >= 0.70 -> z3Seconds += safeDuration
+                pctMaxHr >= 0.60 -> z2Seconds += safeDuration
+                pctMaxHr >= 0.50 -> z1Seconds += safeDuration
+                else -> restSeconds += safeDuration
             }
         }
 
         // Daily incidental movement TRIMP from steps & active calories
-        // (Ensures Fitbit & wearable daily activity registers real strain even when raw HR streaming is disabled)
         val effectiveActiveKcal = when {
             activeCalories > 0.0 -> activeCalories
             steps > 0 -> steps * 0.04
@@ -85,7 +143,6 @@ object StrainEngine {
         }
         val formattedStrain = ((rawStrain * 10.0).roundToInt() / 10.0).coerceIn(0.0, 21.0)
 
-        // Synthesize zone minutes if heartRateSamples was empty but active movement exists
         val (finalZ1, finalZ2, finalZ3) = if (heartRateSamples.isEmpty() && (steps > 0 || activeCalories > 0.0)) {
             val activeWalkMinutes = ((steps / 115).coerceIn(10, 180))
             Triple(
@@ -113,15 +170,11 @@ object StrainEngine {
         )
     }
 
-    /**
-     * Approximate strain score from zone minutes if individual raw seconds samples are unavailable
-     */
     fun calculateStrainFromZoneMinutes(
         zones: HeartRateZoneDistribution,
         restingHeartRate: Int,
         maxHeartRate: Int
     ): Double {
-        // Average HR representations for each zone
         val z1Hr = (restingHeartRate + (maxHeartRate - restingHeartRate) * 0.55).toInt()
         val z2Hr = (restingHeartRate + (maxHeartRate - restingHeartRate) * 0.65).toInt()
         val z3Hr = (restingHeartRate + (maxHeartRate - restingHeartRate) * 0.75).toInt()
