@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DirectionsBike
@@ -28,6 +29,8 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FitnessCenter
@@ -37,18 +40,23 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -57,6 +65,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -119,41 +128,47 @@ fun PostWorkoutSummaryScreen(
                 Spacer(modifier = Modifier.width(4.dp))
                 Column {
                     Text(
-                        text = "Workout Summary",
+                        text = if (summaryData?.isAutoDetectedReview == true) "Review Detected Workout" else "Workout Summary",
                         style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.ExtraBold),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Splits, HR Zones & 30-Day Comparison",
+                        text = if (summaryData?.isAutoDetectedReview == true) {
+                            "Auto-detected from cadence & heart rate • Confirm, edit, or discard"
+                        } else {
+                            "Splits, HR Zones & 30-Day Comparison"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
                 }
             }
 
-            Surface(
-                onClick = onDone,
-                shape = RoundedCornerShape(50),
-                color = BevelRecoveryEmerald.copy(alpha = 0.16f),
-                border = BorderStroke(1.dp, BevelRecoveryEmerald.copy(alpha = 0.4f)),
-                modifier = Modifier.testTag("post_workout_done_pill")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            if (summaryData?.isAutoDetectedReview != true) {
+                Surface(
+                    onClick = onDone,
+                    shape = RoundedCornerShape(50),
+                    color = BevelRecoveryEmerald.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, BevelRecoveryEmerald.copy(alpha = 0.4f)),
+                    modifier = Modifier.testTag("post_workout_done_pill")
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.CheckCircle,
-                        contentDescription = "Done",
-                        tint = BevelRecoveryEmerald,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "Done",
-                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                        color = BevelRecoveryEmerald
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Done",
+                            tint = BevelRecoveryEmerald,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Done",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = BevelRecoveryEmerald
+                        )
+                    }
                 }
             }
         }
@@ -181,6 +196,21 @@ fun PostWorkoutSummaryScreen(
         } else {
             PostWorkoutSummaryContent(
                 data = data,
+                onConfirmDetected = { title, type, dist, cals ->
+                    viewModel.confirmAutoDetectedWorkout(
+                        editedTitle = title,
+                        editedExerciseType = type,
+                        editedDistanceKm = dist,
+                        editedCalories = cals
+                    ) { _, _ ->
+                        onDone()
+                    }
+                },
+                onDiscardDetected = {
+                    viewModel.discardAutoDetectedWorkout {
+                        onDone()
+                    }
+                },
                 onDone = onDone,
                 onAskAiCoach = onAskAiCoach
             )
@@ -191,10 +221,20 @@ fun PostWorkoutSummaryScreen(
 @Composable
 private fun PostWorkoutSummaryContent(
     data: PostWorkoutSummaryData,
+    onConfirmDetected: (String, String, Double, Int) -> Unit,
+    onDiscardDetected: () -> Unit,
     onDone: () -> Unit,
     onAskAiCoach: (String) -> Unit
 ) {
     val workout = data.workout
+    var editedTitle by remember(data.detectedCandidateId, workout.id) { mutableStateOf(workout.title) }
+    var editedExerciseType by remember(data.detectedCandidateId, workout.id) { mutableStateOf(workout.exerciseType) }
+    var editedDistanceText by remember(data.detectedCandidateId, workout.id) {
+        mutableStateOf(String.format(Locale.US, "%.2f", workout.distanceKm))
+    }
+    var editedCaloriesText by remember(data.detectedCandidateId, workout.id) {
+        mutableStateOf(workout.caloriesBurned.toString())
+    }
     val timeFormatter = remember {
         DateTimeFormatter.ofPattern("EEE, MMM d • h:mm a").withZone(ZoneId.systemDefault())
     }
@@ -209,6 +249,182 @@ private fun PostWorkoutSummaryContent(
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        if (data.isAutoDetectedReview) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("aar_review_edit_card"),
+                    shape = RoundedCornerShape(22.dp),
+                    colors = CardDefaults.cardColors(containerColor = BevelCard),
+                    border = BorderStroke(1.dp, BevelStrainAmber.copy(alpha = 0.65f))
+                ) {
+                    Column(modifier = Modifier.padding(18.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.Edit,
+                                    contentDescription = "Auto-Detected Review",
+                                    tint = BevelStrainAmber,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Auto-Detected Activity Review",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = BevelStrainAmber
+                                )
+                            }
+                            data.detectedCadenceSpm?.let { cad ->
+                                Surface(
+                                    shape = RoundedCornerShape(50),
+                                    color = BevelStrainAmber.copy(alpha = 0.16f)
+                                ) {
+                                    Text(
+                                        text = "${cad.toInt()} spm",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                        color = BevelStrainAmber,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = buildString {
+                                append("Detected from sustained cadence > 110 steps/min & elevated HR")
+                                data.detectedSteps?.let { append(" ($it steps)") }
+                                append(". Edit details below before saving.")
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        OutlinedTextField(
+                            value = editedTitle,
+                            onValueChange = { editedTitle = it },
+                            label = { Text("Workout Title") },
+                            singleLine = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("aar_edit_title_input")
+                        )
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Text(
+                            text = "Activity Type",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = TextSecondary
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            listOf("Walking", "Running", "Hiking", "Cycling").forEach { option ->
+                                val selected = editedExerciseType.equals(option, ignoreCase = true)
+                                FilterChip(
+                                    selected = selected,
+                                    onClick = { editedExerciseType = option },
+                                    label = { Text(option, fontSize = 12.sp) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = BevelStrainAmber.copy(alpha = 0.22f),
+                                        selectedLabelColor = BevelStrainAmber
+                                    ),
+                                    modifier = Modifier.testTag("aar_type_chip_${option.lowercase()}")
+                                )
+                            }
+                        }
+
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = editedDistanceText,
+                                onValueChange = { editedDistanceText = it },
+                                label = { Text("Distance (km)") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("aar_edit_distance_input")
+                            )
+                            OutlinedTextField(
+                                value = editedCaloriesText,
+                                onValueChange = { editedCaloriesText = it },
+                                label = { Text("Active Calories") },
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                singleLine = true,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("aar_edit_calories_input")
+                            )
+                        }
+
+                        Spacer(modifier = Modifier.height(14.dp))
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = onDiscardDetected,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("aar_discard_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, BevelStressRose.copy(alpha = 0.6f))
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "Discard activity",
+                                    tint = BevelStressRose,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Discard", color = BevelStressRose, fontWeight = FontWeight.Bold)
+                            }
+
+                            Button(
+                                onClick = {
+                                    val dist = editedDistanceText.toDoubleOrNull() ?: workout.distanceKm
+                                    val cals = editedCaloriesText.toIntOrNull() ?: workout.caloriesBurned
+                                    onConfirmDetected(editedTitle, editedExerciseType, dist, cals)
+                                },
+                                modifier = Modifier
+                                    .weight(1.3f)
+                                    .height(48.dp)
+                                    .testTag("aar_confirm_save_button"),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = BevelRecoveryEmerald)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.CheckCircle,
+                                    contentDescription = "Confirm and save",
+                                    tint = Color.Black,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Confirm & Save", color = Color.Black, fontWeight = FontWeight.ExtraBold)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. Summary Header Card
         item {
             Card(

@@ -1,13 +1,16 @@
 package com.example
 
 import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextReplacement
 import com.example.ui.VerveViewModel
 import com.example.ui.screens.ActivityTrackerScreen
 import com.example.ui.screens.AiCoachScreen
@@ -754,5 +757,134 @@ class ExampleRobolectricTest {
             .performScrollToNode(hasTestTag("today_tile_vitals_hrv"))
         composeTestRule.onNodeWithTag("today_tile_vitals_hrv").assertExists()
         composeTestRule.onNodeWithTag("today_tile_steps").assertDoesNotExist()
+    }
+
+    @Test
+    fun `test WorkManager periodic schedule, AAR notification, live sync status badge, and prefilled workout review confirm or discard`() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.app.Application>()
+
+        // 1. Verify WorkManager 30-min PeriodicWorkRequest & AAR Notification channel + PendingIntent
+        val periodicReq = com.example.worker.HealthSyncScheduler.buildPeriodicRequest()
+        assertTrue(periodicReq.workSpec.isPeriodic)
+        assertEquals(30L * 60_000L, periodicReq.workSpec.intervalDuration)
+
+        val t0 = Instant.ofEpochMilli(System.currentTimeMillis() - 1_200_000L)
+        val candidate = com.example.data.model.DetectedActivityCandidate(
+            id = "aar_${t0.epochSecond}",
+            title = "Afternoon Walk",
+            exerciseType = "Walking",
+            exerciseTypeCode = androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_WALKING,
+            startTime = t0,
+            endTime = t0.plusSeconds(900),
+            durationSeconds = 900L,
+            totalSteps = 1800L,
+            avgCadenceSpm = 120.0,
+            distanceKm = 1.37,
+            avgHeartRate = 118,
+            maxHeartRate = 126,
+            caloriesBurned = 72,
+            avgPaceMinPerKm = 10.95,
+            strainScore = 4.2,
+            trimp = 18.5,
+            zoneDistribution = com.example.data.model.HeartRateZoneDistribution(0, 10, 5, 0, 0, 0)
+        )
+        val serializedCandidate = com.example.data.model.DetectedActivitySerializer.encode(candidate)
+        assertEquals(candidate, com.example.data.model.DetectedActivitySerializer.decode(serializedCandidate))
+        com.example.service.AarNotificationHelper.ensureChannel(context)
+        val nm = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
+        assertTrue(nm.getNotificationChannel(com.example.service.AarNotificationHelper.CHANNEL_ID) != null)
+        // Robolectric grants manifest permissions or skips cleanly; calling notifyDetectedActivity must not throw
+        com.example.service.AarNotificationHelper.notifyDetectedActivity(context, candidate)
+
+        // 2. Seed DB, set sync timestamp 2 minutes ago, trigger pending AAR candidate, and launch VerveApp
+        val viewModel = VerveViewModel(context)
+        kotlinx.coroutines.runBlocking {
+            viewModel.repository.deleteAllData()
+            viewModel.repository.seedInitialHistoricalData()
+            viewModel.updateProfile(viewModel.userProfile.value.copy(hasCompletedOnboarding = true))
+            val syncDeadline = System.currentTimeMillis() + 3000L
+            while (viewModel.isSyncing.value && System.currentTimeMillis() < syncDeadline) {
+                kotlinx.coroutines.delay(40L)
+            }
+            viewModel.repository.recordSyncTimestamp(System.currentTimeMillis() - 125_000L)
+            viewModel.triggerPreviewDetectedActivity(candidate, postNotification = false)
+        }
+
+        composeTestRule.setContent {
+            VerveApp(viewModel = viewModel)
+        }
+        composeTestRule.waitForIdle()
+
+        // Verify live sync indicator badge in Today header shows "Synced 2m ago"
+        composeTestRule.onNodeWithTag("header_sync_status_text").assertExists()
+        composeTestRule.onNodeWithTag("header_sync_status_text").assertTextEquals("Synced 2m ago")
+
+        // Verify AAR notification banner displays exact message and opens pre-filled Post-Workout Summary
+        composeTestRule.onNodeWithTag("pending_aar_banner").assertExists()
+        composeTestRule.onNodeWithText("We noticed a 15-minute walk! Tap to review and save.").assertExists()
+        composeTestRule.onNodeWithTag("pending_aar_review_button").performClick()
+        composeTestRule.waitUntil(timeoutMillis = 3000L) {
+            composeTestRule.onAllNodesWithTag("post_workout_summary_screen").fetchSemanticsNodes().isNotEmpty()
+        }
+        composeTestRule.waitForIdle()
+
+        // Pre-filled editable review screen renders
+        composeTestRule.onNodeWithTag("post_workout_summary_screen").assertExists()
+        composeTestRule.onNodeWithTag("aar_review_edit_card").assertExists()
+        composeTestRule.onNodeWithTag("aar_edit_title_input").performTextReplacement("Brisk River Walk")
+        composeTestRule.waitForIdle()
+
+        // Confirm & Save persists to Room, clears pending banner, and deduplicates overlapping HC copy
+        composeTestRule.onNodeWithTag("aar_confirm_save_button").performClick()
+        composeTestRule.waitUntil(timeoutMillis = 3000L) {
+            viewModel.pendingDetectedActivity.value == null
+        }
+        composeTestRule.waitForIdle()
+
+        kotlinx.coroutines.runBlocking {
+            val todayWorkouts = viewModel.repository.database.workoutDao().getWorkoutsForDateSync(java.time.LocalDate.now())
+            assertTrue("Confirmed AAR workout must be saved in Room", todayWorkouts.any { it.title == "Brisk River Walk" })
+
+            // Insert overlapping HC duplicate and verify deduplicateWorkoutsForDate removes the duplicate
+            val hcDup = com.example.data.local.WorkoutEntity.fromDomain(
+                candidate.toWorkoutSession().copy(
+                    id = "hc_dup_${t0.epochSecond}",
+                    startTime = t0.plusSeconds(15),
+                    endTime = t0.plusSeconds(910)
+                ),
+                java.time.LocalDate.now()
+            )
+            viewModel.repository.database.workoutDao().insertWorkouts(listOf(hcDup))
+            val removedCount = viewModel.repository.deduplicateWorkoutsForDate(java.time.LocalDate.now())
+            assertEquals(1, removedCount)
+            val afterDedup = viewModel.repository.database.workoutDao().getWorkoutsForDateSync(java.time.LocalDate.now())
+            assertTrue(afterDedup.none { it.id == hcDup.id })
+            assertTrue(afterDedup.any { it.title == "Brisk River Walk" })
+        }
+
+        // Verify Discard flow clears pending candidate cleanly
+        val candidate2 = candidate.copy(
+            id = "aar_${t0.minusSeconds(3600).epochSecond}",
+            startTime = t0.minusSeconds(3600),
+            endTime = t0.minusSeconds(2700),
+            title = "Evening Walk"
+        )
+        viewModel.triggerPreviewDetectedActivity(candidate2, postNotification = false)
+        composeTestRule.waitForIdle()
+        var reviewReady = false
+        viewModel.openDetectedActivityReview(candidate2.id) { reviewReady = true }
+        kotlinx.coroutines.runBlocking {
+            val deadline = System.currentTimeMillis() + 2000L
+            while (!reviewReady && System.currentTimeMillis() < deadline) {
+                kotlinx.coroutines.delay(40L)
+            }
+            var discarded = false
+            viewModel.discardAutoDetectedWorkout { discarded = true }
+            val deadline2 = System.currentTimeMillis() + 2000L
+            while (!discarded && System.currentTimeMillis() < deadline2) {
+                kotlinx.coroutines.delay(40L)
+            }
+            assertEquals(null, viewModel.pendingDetectedActivity.value)
+        }
     }
 }

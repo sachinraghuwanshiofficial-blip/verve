@@ -10,6 +10,7 @@ import com.example.data.model.AiChatMessage
 import com.example.data.model.DailySummary
 import com.example.data.model.DashboardTileId
 import com.example.data.model.DashboardViewDensity
+import com.example.data.model.DetectedActivityCandidate
 import com.example.data.model.MetricCatalog
 import com.example.data.model.MetricInfoContent
 import com.example.data.model.MetricType
@@ -22,6 +23,7 @@ import com.example.service.ActiveWorkoutState
 import com.example.service.ActivityKind
 import com.example.service.ActivityTrackingService
 import com.example.service.WorkoutTrackerController
+import com.example.worker.HealthSyncScheduler
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -85,11 +87,17 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
     private val _postWorkoutSummary = MutableStateFlow<PostWorkoutSummaryData?>(null)
     val postWorkoutSummary: StateFlow<PostWorkoutSummaryData?> = _postWorkoutSummary.asStateFlow()
 
+    val lastSyncTimestampMillis: StateFlow<Long?> = repository.lastSyncTimestampMillis
+    val pendingDetectedActivity: StateFlow<DetectedActivityCandidate?> = repository.pendingDetectedActivity
+
     private var liveHrPollJob: Job? = null
+    private var realtimeAarMonitorJob: Job? = null
 
     init {
+        HealthSyncScheduler.schedulePeriodicSync(application)
         checkPermissions()
         refreshData()
+        startRealtimeAarMonitor()
     }
 
     fun checkPermissions() {
@@ -106,10 +114,31 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
     fun onPermissionsResult(granted: Boolean) {
         viewModelScope.launch {
             try {
-                _hasPermissions.value = repository.healthConnectManager.hasAnyPermission()
+                val hasPerms = repository.healthConnectManager.hasAnyPermission()
+                _hasPermissions.value = hasPerms
+                if (hasPerms || granted) {
+                    HealthSyncScheduler.schedulePeriodicSync(getApplication())
+                    startRealtimeAarMonitor()
+                }
                 refreshData()
             } catch (e: Exception) {
                 _hasPermissions.value = false
+            }
+        }
+    }
+
+    private fun startRealtimeAarMonitor() {
+        if (realtimeAarMonitorJob?.isActive == true) return
+        realtimeAarMonitorJob = viewModelScope.launch {
+            while (isActive) {
+                if (_hasPermissions.value && !activeWorkoutState.value.isActive) {
+                    try {
+                        repository.evaluateRealtimeCadenceAndHeartRate(triggerNotification = true)
+                    } catch (_: Exception) {
+                        // Safe no-op if background read isn't available yet
+                    }
+                }
+                delay(60_000L)
             }
         }
     }
@@ -406,6 +435,76 @@ class VerveViewModel(application: Application) : AndroidViewModel(application) {
         liveHrPollJob = null
         ActivityTrackingService.stop(context)
         WorkoutTrackerController.stopAndReset()
+    }
+
+    fun openDetectedActivityReview(candidateId: String? = null, onReady: (String) -> Unit) {
+        viewModelScope.launch {
+            val candidate = repository.loadPendingCandidateById(candidateId)
+                ?: repository.pendingDetectedActivity.value
+                ?: return@launch
+            _postWorkoutSummary.value = repository.buildPostWorkoutReviewSummary(candidate)
+            onReady(candidate.id)
+        }
+    }
+
+    fun confirmAutoDetectedWorkout(
+        editedTitle: String,
+        editedExerciseType: String,
+        editedDistanceKm: Double,
+        editedCalories: Int,
+        onComplete: (WorkoutSession?, Boolean) -> Unit
+    ) {
+        viewModelScope.launch {
+            val candidate = repository.pendingDetectedActivity.value
+                ?: repository.loadPendingCandidateById(_postWorkoutSummary.value?.detectedCandidateId)
+            if (candidate == null) {
+                onComplete(null, false)
+                return@launch
+            }
+            try {
+                val (saved, syncedToHc) = repository.confirmDetectedActivity(
+                    candidate = candidate,
+                    editedTitle = editedTitle,
+                    editedExerciseType = editedExerciseType,
+                    editedDistanceKm = editedDistanceKm,
+                    editedCalories = editedCalories
+                )
+                _postWorkoutSummary.value = repository.buildPostWorkoutSummary(
+                    workout = saved,
+                    durationSeconds = candidate.durationSeconds,
+                    syncedToHealthConnect = syncedToHc
+                )
+                _syncSummary.value = HealthSyncSummary(
+                    isSuccess = true,
+                    distanceKm = saved.distanceKm,
+                    activeCalories = saved.caloriesBurned.toDouble(),
+                    workoutsCount = 1,
+                    isLiveHealthConnect = syncedToHc,
+                    message = "Confirmed ${saved.title} (${saved.durationMinutes}m)."
+                )
+                onComplete(saved, syncedToHc)
+            } catch (e: Exception) {
+                onComplete(null, false)
+            }
+        }
+    }
+
+    fun discardAutoDetectedWorkout(onComplete: () -> Unit) {
+        viewModelScope.launch {
+            val candidate = repository.pendingDetectedActivity.value
+                ?: repository.loadPendingCandidateById(_postWorkoutSummary.value?.detectedCandidateId)
+            if (candidate != null) {
+                repository.discardDetectedActivity(candidate)
+            }
+            if (_postWorkoutSummary.value?.isAutoDetectedReview == true) {
+                _postWorkoutSummary.value = null
+            }
+            onComplete()
+        }
+    }
+
+    fun triggerPreviewDetectedActivity(candidate: DetectedActivityCandidate, postNotification: Boolean = false) {
+        repository.triggerDetectedActivityCandidateForPreview(candidate, postNotification)
     }
 
     fun loadHealthConnectRawReport() {

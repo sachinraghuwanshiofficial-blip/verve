@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -16,6 +17,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -30,6 +32,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.model.MetricType
+import com.example.service.AarNotificationHelper
 import com.example.ui.VerveViewModel
 import com.example.ui.navigation.Screen
 import com.example.ui.screens.ActivityTrackerScreen
@@ -49,21 +52,48 @@ import com.example.ui.theme.RecoveryGreen
 import com.example.ui.theme.SleepCyan
 import com.example.ui.theme.StrainOrange
 import com.example.ui.theme.VerveTheme
+import com.example.worker.HealthSyncScheduler
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
+    private val pendingReviewActivityIdFlow = MutableStateFlow<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        HealthSyncScheduler.schedulePeriodicSync(this)
+        handleNotificationIntent(intent)
         setContent {
             VerveTheme {
-                VerveApp()
+                val pendingId by pendingReviewActivityIdFlow.collectAsState()
+                VerveApp(
+                    initialDetectedActivityId = pendingId,
+                    onConsumedDetectedActivity = { pendingReviewActivityIdFlow.value = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val candidateId = intent?.getStringExtra(AarNotificationHelper.EXTRA_DETECTED_ACTIVITY_ID)
+        if (!candidateId.isNullOrBlank()) {
+            pendingReviewActivityIdFlow.value = candidateId
         }
     }
 }
 
 @Composable
-fun VerveApp(viewModel: VerveViewModel = viewModel()) {
+fun VerveApp(
+    viewModel: VerveViewModel = viewModel(),
+    initialDetectedActivityId: String? = null,
+    onConsumedDetectedActivity: () -> Unit = {}
+) {
     val userProfile by viewModel.userProfile.collectAsState()
     var currentScreen by remember {
         mutableStateOf<Screen>(
@@ -72,6 +102,16 @@ fun VerveApp(viewModel: VerveViewModel = viewModel()) {
     }
     var previousScreen by remember { mutableStateOf<Screen>(Screen.Today) }
     var coachInitialPrompt by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(initialDetectedActivityId) {
+        if (!initialDetectedActivityId.isNullOrBlank()) {
+            viewModel.openDetectedActivityReview(initialDetectedActivityId) { id ->
+                previousScreen = Screen.Today
+                currentScreen = Screen.PostWorkoutSummary(id)
+                onConsumedDetectedActivity()
+            }
+        }
+    }
 
     val openMetricDetail: (MetricType) -> Unit = { metricType ->
         if (currentScreen !is Screen.MetricDetail) {

@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import androidx.health.connect.client.records.SleepSessionRecord
 import com.example.data.ai.GeminiCoachService
+import com.example.data.engine.ActivityRecognitionEngine
 import com.example.data.engine.HealthConnectAnalyticsEngine
 import com.example.data.engine.RecoveryEngine
 import com.example.data.engine.SleepEngine
@@ -20,6 +21,8 @@ import com.example.data.model.BiologicalSex
 import com.example.data.model.DailySummary
 import com.example.data.model.DashboardTileId
 import com.example.data.model.DashboardViewDensity
+import com.example.data.model.DetectedActivityCandidate
+import com.example.data.model.DetectedActivitySerializer
 import com.example.data.model.HeartRateZoneDistribution
 import com.example.data.model.KilometerSplit
 import com.example.data.model.MessageSender
@@ -55,6 +58,53 @@ class HealthRepository(
     private val chatMessageDao = database.chatMessageDao()
 
     private val prefs = context.getSharedPreferences("verve_user_prefs", Context.MODE_PRIVATE)
+
+    init {
+        refreshPersistedSyncState()
+    }
+
+    val lastSyncTimestampMillis: StateFlow<Long?> = SyncStateBus.lastSyncMillis.asStateFlow()
+    val pendingDetectedActivity: StateFlow<DetectedActivityCandidate?> = SyncStateBus.pendingCandidate.asStateFlow()
+
+    fun refreshPersistedSyncState() {
+        val ts = prefs.getLong(KEY_LAST_SYNC_MILLIS, 0L).takeIf { it > 0L }
+        SyncStateBus.lastSyncMillis.value = ts
+        val rawCandidate = prefs.getString(KEY_PENDING_AAR_JSON, null)
+        SyncStateBus.pendingCandidate.value = DetectedActivitySerializer.decode(rawCandidate)
+    }
+
+    fun recordSyncTimestamp(timestampMillis: Long = System.currentTimeMillis()) {
+        prefs.edit().putLong(KEY_LAST_SYNC_MILLIS, timestampMillis).apply()
+        SyncStateBus.lastSyncMillis.value = timestampMillis
+    }
+
+    private fun setPendingDetectedActivity(candidate: DetectedActivityCandidate?) {
+        if (candidate == null) {
+            prefs.edit().remove(KEY_PENDING_AAR_JSON).apply()
+        } else {
+            prefs.edit().putString(KEY_PENDING_AAR_JSON, DetectedActivitySerializer.encode(candidate)).apply()
+        }
+        SyncStateBus.pendingCandidate.value = candidate
+    }
+
+    fun loadPendingCandidateById(candidateId: String?): DetectedActivityCandidate? {
+        refreshPersistedSyncState()
+        val current = SyncStateBus.pendingCandidate.value
+        return if (candidateId == null || current?.id == candidateId) current else null
+    }
+
+    private fun getDismissedAarStartSeconds(): Set<Long> {
+        val raw = prefs.getStringSet(KEY_DISMISSED_AAR_STARTS, emptySet()) ?: emptySet()
+        return raw.mapNotNull { it.toLongOrNull() }.toSet()
+    }
+
+    private fun markAarWindowHandled(startEpochSecond: Long) {
+        val existing = prefs.getStringSet(KEY_DISMISSED_AAR_STARTS, emptySet())?.toMutableSet() ?: mutableSetOf()
+        existing.add(startEpochSecond.toString())
+        // Keep last 40 entries bounded
+        val bounded = existing.mapNotNull { it.toLongOrNull() }.sortedDescending().take(40).map { it.toString() }.toSet()
+        prefs.edit().putStringSet(KEY_DISMISSED_AAR_STARTS, bounded).apply()
+    }
 
     var userProfile: UserProfile = loadUserProfile()
         set(value) {
@@ -256,6 +306,9 @@ class HealthRepository(
                 syncHistoryFromHealthConnect(days = 28)
                 // Sync today's live data
                 val summaryResult = syncFromHealthConnect(today)
+                if (summaryResult.isSuccess) {
+                    recordSyncTimestamp()
+                }
                 return@withContext summaryResult
             } catch (e: Exception) {
                 return@withContext HealthSyncSummary(
@@ -304,8 +357,8 @@ class HealthRepository(
         val liveActiveCals = healthConnectManager.readActiveCalories(startOfDay, endOfDay)
         val liveTotalCals = healthConnectManager.readTotalCalories(startOfDay, endOfDay)
         val liveSleepRecords = healthConnectManager.readSleepSessions(sleepWindowStart, endOfDay)
-        val liveWorkouts = healthConnectManager.readWorkouts(startOfDay, endOfDay)
-        val workoutWindows = liveWorkouts.map { it.startTime to it.endTime }
+        val liveWorkoutRecords = healthConnectManager.readWorkoutRecordsWithMetadata(startOfDay, endOfDay)
+        val workoutWindows = liveWorkoutRecords.map { it.startTime to it.endTime }
         val hrSamples = healthConnectManager.readHeartRateSamples(startOfDay, endOfDay, workoutWindows)
         val timestampedHrSamples = healthConnectManager.readTimestampedHeartRateSamples(startOfDay, endOfDay)
         val timedSteps = healthConnectManager.readTimedSteps(startOfDay, endOfDay)
@@ -322,7 +375,7 @@ class HealthRepository(
             todaySleepSessions.isNotEmpty() ||
             liveRhr != null ||
             liveHrv != null ||
-            liveWorkouts.isNotEmpty() ||
+            liveWorkoutRecords.isNotEmpty() ||
             hrSamples.isNotEmpty() ||
             liveActiveCals > 0.0 ||
             liveTotalCals > 0.0 ||
@@ -393,9 +446,15 @@ class HealthRepository(
             steps = steps
         )
 
-        // 4. Ingest workouts with actual workout window HR, calories, and distance
-        val workoutsList = mutableListOf<WorkoutEntity>()
-        for (session in liveWorkouts) {
+        // 4. Ingest external workouts (Fitbit, Google Fit, etc.) and deduplicate against local sessions
+        val existingTodayWorkouts = workoutDao.getWorkoutsForDateSync(today).map { it.toDomain() }
+        val externalImported = mutableListOf<WorkoutSession>()
+        for (session in liveWorkoutRecords) {
+            val isOwnVerveRecord = session.sourcePackage == context.packageName ||
+                session.clientRecordId?.startsWith("verve_") == true ||
+                session.clientRecordId?.startsWith("aar_") == true
+            if (isOwnVerveRecord) continue
+
             val duration = ChronoUnit.MINUTES.between(session.startTime, session.endTime).toInt().coerceAtLeast(1)
             val sessionTitle = session.title?.takeIf { it.isNotBlank() }
                 ?: session.notes?.takeIf { it.isNotBlank() }
@@ -421,27 +480,43 @@ class HealthRepository(
             val caloriesInt = if (workoutCals > 0.0) workoutCals.toInt() else (duration * 7.0).toInt()
             val avgPace = if (workoutDistKm > 0.05) duration / workoutDistKm else null
 
-            val workout = WorkoutSession(
-                id = "hc_${session.metadata.id.ifBlank { session.startTime.toEpochMilli().toString() }}",
-                title = sessionTitle,
-                exerciseType = mapExerciseTypeLabel(session.exerciseType),
-                startTime = session.startTime,
-                endTime = session.endTime,
-                durationMinutes = duration,
-                avgHeartRate = avgHr,
-                maxHeartRate = maxHr,
-                caloriesBurned = caloriesInt,
-                distanceKm = workoutDistKm,
-                avgPaceMinPerKm = avgPace,
-                strainScore = workoutStrainResult.strainScore,
-                trimp = workoutStrainResult.totalTrimp,
-                zoneDistribution = workoutStrainResult.zoneDistribution
+            externalImported.add(
+                WorkoutSession(
+                    id = "hc_${session.hcId.ifBlank { session.startTime.toEpochMilli().toString() }}",
+                    title = sessionTitle,
+                    exerciseType = mapExerciseTypeLabel(session.exerciseType),
+                    startTime = session.startTime,
+                    endTime = session.endTime,
+                    durationMinutes = duration,
+                    avgHeartRate = avgHr,
+                    maxHeartRate = maxHr,
+                    caloriesBurned = caloriesInt,
+                    distanceKm = workoutDistKm,
+                    avgPaceMinPerKm = avgPace,
+                    strainScore = workoutStrainResult.strainScore,
+                    trimp = workoutStrainResult.totalTrimp,
+                    zoneDistribution = workoutStrainResult.zoneDistribution
+                )
             )
-            workoutsList.add(WorkoutEntity.fromDomain(workout, today))
         }
-        if (workoutsList.isNotEmpty()) {
-            workoutDao.insertWorkouts(workoutsList)
+        val dedupeResult = ActivityRecognitionEngine.deduplicateWorkouts(existingTodayWorkouts + externalImported)
+        if (dedupeResult.duplicateIdsToDelete.isNotEmpty()) {
+            workoutDao.deleteWorkoutsByIds(dedupeResult.duplicateIdsToDelete)
         }
+        val mergedWorkoutsToSave = dedupeResult.kept.map { WorkoutEntity.fromDomain(it, today) }
+        if (mergedWorkoutsToSave.isNotEmpty()) {
+            workoutDao.insertWorkouts(mergedWorkoutsToSave)
+        }
+        val workoutsList = mergedWorkoutsToSave
+
+        // 4b. Evaluate Automatic Activity Recognition (cadence > 110 spm for > 3 min + elevated HR)
+        evaluateAarCandidates(
+            timedSteps = timedSteps,
+            hrSamples = timestampedHrSamples,
+            restingHeartRate = rhr,
+            existingWorkouts = dedupeResult.kept,
+            triggerNotification = true
+        )
 
         // 5. Calculate Upgraded Composite Sleep Performance (50/25/15/10 + Nap Debt Credit)
         val sleepResult = SleepEngine.calculateSleepPerformance(
@@ -865,6 +940,7 @@ class HealthRepository(
         )
 
         workoutDao.insertWorkouts(listOf(WorkoutEntity.fromDomain(workout, today)))
+        deduplicateWorkoutsForDate(today)
 
         val newCardioLoad = kotlin.math.round((existingToday.cardioLoad + finalTrimp) * 10.0) / 10.0
         val newTotalStrain = kotlin.math.round((21.0 * (1.0 - kotlin.math.exp(-newCardioLoad / 90.0))) * 10.0) / 10.0
@@ -1419,5 +1495,245 @@ class HealthRepository(
         } catch (e: Exception) {
             "{\"error\": \"Export failed: ${e.message}\"}"
         }
+    }
+
+    data class BackgroundSyncOutcome(
+        val isSuccess: Boolean,
+        val isTransientFailure: Boolean,
+        val importedWorkoutsCount: Int,
+        val detectedCandidate: DetectedActivityCandidate?
+    )
+
+    suspend fun performBackgroundSyncAndAar(triggerNotification: Boolean = true): BackgroundSyncOutcome =
+        withContext(Dispatchers.IO) {
+            if (!healthConnectManager.isHealthConnectAvailable() || !healthConnectManager.hasAnyPermission()) {
+                return@withContext BackgroundSyncOutcome(
+                    isSuccess = false,
+                    isTransientFailure = false,
+                    importedWorkoutsCount = 0,
+                    detectedCandidate = null
+                )
+            }
+            return@withContext try {
+                val summary = syncData()
+                val detected = SyncStateBus.pendingCandidate.value
+                if (triggerNotification && detected != null) {
+                    maybeNotifyDetectedActivity(detected)
+                }
+                BackgroundSyncOutcome(
+                    isSuccess = summary.isSuccess,
+                    isTransientFailure = false,
+                    importedWorkoutsCount = summary.workoutsCount,
+                    detectedCandidate = detected
+                )
+            } catch (e: java.io.IOException) {
+                BackgroundSyncOutcome(
+                    isSuccess = false,
+                    isTransientFailure = true,
+                    importedWorkoutsCount = 0,
+                    detectedCandidate = null
+                )
+            } catch (e: Exception) {
+                BackgroundSyncOutcome(
+                    isSuccess = false,
+                    isTransientFailure = false,
+                    importedWorkoutsCount = 0,
+                    detectedCandidate = null
+                )
+            }
+        }
+
+    suspend fun evaluateRealtimeCadenceAndHeartRate(triggerNotification: Boolean = true): DetectedActivityCandidate? =
+        withContext(Dispatchers.IO) {
+            if (!healthConnectManager.isHealthConnectAvailable() || !healthConnectManager.hasAnyPermission()) {
+                return@withContext null
+            }
+            val now = Instant.now()
+            val windowStart = now.minus(3, ChronoUnit.HOURS)
+            val today = LocalDate.now()
+            val timedSteps = healthConnectManager.readTimedSteps(windowStart, now)
+            val hrSamples = healthConnectManager.readTimestampedHeartRateSamples(windowStart, now)
+            val rhr = dailySummaryDao.getSummaryForDateSync(today)?.restingHeartRate
+                ?: userProfile.baselineRestingHeartRate
+            val existingWorkouts = workoutDao.getWorkoutsForDateSync(today).map { it.toDomain() }
+            evaluateAarCandidates(
+                timedSteps = timedSteps,
+                hrSamples = hrSamples,
+                restingHeartRate = rhr,
+                existingWorkouts = existingWorkouts,
+                triggerNotification = triggerNotification
+            )
+        }
+
+    private fun evaluateAarCandidates(
+        timedSteps: List<Triple<Instant, Instant, Long>>,
+        hrSamples: List<Pair<Instant, Int>>,
+        restingHeartRate: Int,
+        existingWorkouts: List<WorkoutSession>,
+        triggerNotification: Boolean
+    ): DetectedActivityCandidate? {
+        val candidates = ActivityRecognitionEngine.detectActivities(
+            timedSteps = timedSteps,
+            hrSamples = hrSamples,
+            restingHeartRate = restingHeartRate,
+            maxHeartRate = userProfile.estimatedMaxHeartRate,
+            userWeightKg = userProfile.weightKg,
+            biologicalSex = userProfile.biologicalSex,
+            existingWorkouts = existingWorkouts,
+            dismissedStartEpochSeconds = getDismissedAarStartSeconds()
+        )
+        val topCandidate = candidates.firstOrNull()
+        if (topCandidate != null) {
+            setPendingDetectedActivity(topCandidate)
+            if (triggerNotification) {
+                maybeNotifyDetectedActivity(topCandidate)
+            }
+        }
+        return topCandidate
+    }
+
+    private fun maybeNotifyDetectedActivity(candidate: DetectedActivityCandidate) {
+        val lastNotified = prefs.getString(KEY_LAST_NOTIFIED_AAR_ID, null)
+        if (lastNotified != candidate.id) {
+            val posted = com.example.service.AarNotificationHelper.notifyDetectedActivity(context, candidate)
+            if (posted) {
+                prefs.edit().putString(KEY_LAST_NOTIFIED_AAR_ID, candidate.id).apply()
+            }
+        }
+    }
+
+    fun triggerDetectedActivityCandidateForPreview(
+        candidate: DetectedActivityCandidate,
+        postNotification: Boolean = false
+    ) {
+        setPendingDetectedActivity(candidate)
+        if (postNotification) {
+            maybeNotifyDetectedActivity(candidate)
+        }
+    }
+
+    suspend fun buildPostWorkoutReviewSummary(candidate: DetectedActivityCandidate): PostWorkoutSummaryData =
+        withContext(Dispatchers.IO) {
+            val base = buildPostWorkoutSummary(
+                workout = candidate.toWorkoutSession(),
+                durationSeconds = candidate.durationSeconds,
+                syncedToHealthConnect = false
+            )
+            base.copy(
+                isAutoDetectedReview = true,
+                detectedCadenceSpm = candidate.avgCadenceSpm,
+                detectedSteps = candidate.totalSteps,
+                detectedCandidateId = candidate.id
+            )
+        }
+
+    suspend fun confirmDetectedActivity(
+        candidate: DetectedActivityCandidate,
+        editedTitle: String,
+        editedExerciseType: String,
+        editedDistanceKm: Double,
+        editedCalories: Int
+    ): Pair<WorkoutSession, Boolean> = withContext(Dispatchers.IO) {
+        val today = LocalDate.now()
+        val cleanTitle = editedTitle.trim().ifBlank { candidate.title }
+        val cleanType = editedExerciseType.trim().ifBlank { candidate.exerciseType }
+        val exerciseCode = when {
+            cleanType.contains("run", ignoreCase = true) ->
+                androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_RUNNING
+            cleanType.contains("cycl", ignoreCase = true) || cleanType.contains("bik", ignoreCase = true) ->
+                androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_BIKING
+            cleanType.contains("hik", ignoreCase = true) ->
+                androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_HIKING
+            else -> androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_WALKING
+        }
+        val roundedDist = kotlin.math.round(editedDistanceKm.coerceAtLeast(0.0) * 100.0) / 100.0
+        val cleanCalories = editedCalories.coerceAtLeast(0)
+        val pace = if (roundedDist > 0.05) (candidate.durationSeconds / 60.0) / roundedDist else null
+        val workoutId = "aar_${candidate.startTime.toEpochMilli()}"
+
+        val savedWorkout = WorkoutSession(
+            id = workoutId,
+            title = cleanTitle,
+            exerciseType = cleanType,
+            startTime = candidate.startTime,
+            endTime = candidate.endTime,
+            durationMinutes = candidate.durationMinutes,
+            avgHeartRate = candidate.avgHeartRate,
+            maxHeartRate = candidate.maxHeartRate,
+            caloriesBurned = cleanCalories,
+            distanceKm = roundedDist,
+            avgPaceMinPerKm = pace,
+            strainScore = candidate.strainScore,
+            trimp = candidate.trimp,
+            zoneDistribution = candidate.zoneDistribution
+        )
+
+        workoutDao.insertWorkouts(listOf(WorkoutEntity.fromDomain(savedWorkout, today)))
+        deduplicateWorkoutsForDate(today)
+
+        val existingToday = dailySummaryDao.getSummaryForDateSync(today)?.toDomain()
+        if (existingToday != null) {
+            // Avoid double-counting steps/calories already streamed from Health Connect StepsRecord
+            val updatedSummary = if (!existingToday.isLiveHealthConnect) {
+                val newCardioLoad = kotlin.math.round((existingToday.cardioLoad + savedWorkout.trimp) * 10.0) / 10.0
+                val newStrain = kotlin.math.round((21.0 * (1.0 - kotlin.math.exp(-newCardioLoad / 90.0))) * 10.0) / 10.0
+                existingToday.copy(
+                    distanceKm = kotlin.math.round((existingToday.distanceKm + roundedDist) * 100.0) / 100.0,
+                    activeCalories = existingToday.activeCalories + cleanCalories,
+                    totalCalories = existingToday.totalCalories + cleanCalories,
+                    activeMinutes = existingToday.activeMinutes + candidate.durationMinutes,
+                    cardioLoad = newCardioLoad,
+                    strainScore = newStrain.coerceIn(0.0, 21.0)
+                )
+            } else {
+                existingToday.copy(
+                    activeMinutes = maxOf(existingToday.activeMinutes, candidate.durationMinutes)
+                )
+            }
+            dailySummaryDao.insertOrUpdate(DailySummaryEntity.fromDomain(updatedSummary))
+        }
+
+        val syncedToHc = healthConnectManager.writeWorkoutSession(
+            clientRecordId = workoutId,
+            title = cleanTitle,
+            exerciseTypeInt = exerciseCode,
+            startTime = candidate.startTime,
+            endTime = candidate.endTime,
+            distanceKm = roundedDist,
+            activeCaloriesKcal = cleanCalories.toDouble()
+        )
+
+        markAarWindowHandled(candidate.startTime.epochSecond)
+        setPendingDetectedActivity(null)
+        com.example.service.AarNotificationHelper.cancelDetectedActivityNotification(context)
+
+        Pair(savedWorkout, syncedToHc)
+    }
+
+    suspend fun discardDetectedActivity(candidate: DetectedActivityCandidate) = withContext(Dispatchers.IO) {
+        markAarWindowHandled(candidate.startTime.epochSecond)
+        setPendingDetectedActivity(null)
+        com.example.service.AarNotificationHelper.cancelDetectedActivityNotification(context)
+    }
+
+    suspend fun deduplicateWorkoutsForDate(date: LocalDate): Int = withContext(Dispatchers.IO) {
+        val current = workoutDao.getWorkoutsForDateSync(date).map { it.toDomain() }
+        val result = ActivityRecognitionEngine.deduplicateWorkouts(current)
+        if (result.duplicateIdsToDelete.isNotEmpty()) {
+            workoutDao.deleteWorkoutsByIds(result.duplicateIdsToDelete)
+        }
+        result.duplicateIdsToDelete.size
+    }
+
+    private object SyncStateBus {
+        val lastSyncMillis = MutableStateFlow<Long?>(null)
+        val pendingCandidate = MutableStateFlow<DetectedActivityCandidate?>(null)
+    }
+
+    companion object {
+        private const val KEY_LAST_SYNC_MILLIS = "last_hc_sync_millis"
+        private const val KEY_PENDING_AAR_JSON = "pending_aar_candidate_json"
+        private const val KEY_DISMISSED_AAR_STARTS = "dismissed_aar_starts"
+        private const val KEY_LAST_NOTIFIED_AAR_ID = "last_notified_aar_id"
     }
 }

@@ -698,4 +698,143 @@ class ExampleUnitTest {
         val decoded = com.example.data.model.TodayDashboardConfig.decodeTileKeys(encoded)
         assertEquals(withoutSteps.activeTiles, decoded)
     }
+
+    @Test
+    fun `automatic activity recognition detects sustained 15-min walk above 110 spm with elevated HR and filters short or resting bursts`() {
+        val base = java.time.Instant.parse("2026-04-12T10:00:00Z")
+
+        // 15-minute brisk walk at 120 spm (15 x 1-min buckets of 120 steps) + elevated HR (~118 bpm vs RHR 56)
+        val walkSteps = (0 until 15).map { idx ->
+            Triple(base.plusSeconds(idx * 60L), base.plusSeconds((idx + 1) * 60L), 120L)
+        }
+        val walkHr = (0..15).map { idx ->
+            base.plusSeconds(idx * 60L) to (116 + (idx % 6))
+        }
+
+        val detected = com.example.data.engine.ActivityRecognitionEngine.detectActivities(
+            timedSteps = walkSteps,
+            hrSamples = walkHr,
+            restingHeartRate = 56,
+            maxHeartRate = 188,
+            userWeightKg = 72.0,
+            biologicalSex = BiologicalSex.MALE,
+            now = base.plusSeconds(16 * 60L)
+        )
+        assertEquals(1, detected.size)
+        val candidate = detected.first()
+        assertEquals("Walking", candidate.exerciseType)
+        assertEquals(15, candidate.durationMinutes)
+        assertEquals(1800L, candidate.totalSteps)
+        assertEquals(120.0, candidate.avgCadenceSpm, 0.1)
+        assertEquals("We noticed a 15-minute walk! Tap to review and save.", candidate.notificationMessage)
+
+        // Running cadence >= 145 spm classifies as Running
+        val runSteps = (0 until 10).map { idx ->
+            Triple(base.plusSeconds(idx * 60L), base.plusSeconds((idx + 1) * 60L), 162L)
+        }
+        val runHr = (0..10).map { idx -> base.plusSeconds(idx * 60L) to 156 }
+        val runCandidate = com.example.data.engine.ActivityRecognitionEngine.detectActivities(
+            timedSteps = runSteps,
+            hrSamples = runHr,
+            restingHeartRate = 56,
+            maxHeartRate = 188,
+            userWeightKg = 72.0,
+            biologicalSex = BiologicalSex.MALE
+        ).first()
+        assertEquals("Running", runCandidate.exerciseType)
+        assertEquals("We noticed a 10-minute run! Tap to review and save.", runCandidate.notificationMessage)
+
+        // <= 3 minutes (180s) must NOT trigger AAR
+        val shortBurst = (0 until 3).map { idx ->
+            Triple(base.plusSeconds(idx * 60L), base.plusSeconds((idx + 1) * 60L), 130L)
+        }
+        assertTrue(
+            com.example.data.engine.ActivityRecognitionEngine.detectActivities(
+                timedSteps = shortBurst,
+                hrSamples = walkHr,
+                restingHeartRate = 56,
+                maxHeartRate = 188,
+                userWeightKg = 72.0,
+                biologicalSex = BiologicalSex.MALE
+            ).isEmpty()
+        )
+
+        // Resting HR (64 bpm) with high cadence must NOT trigger AAR
+        val restingHr = (0..15).map { idx -> base.plusSeconds(idx * 60L) to 64 }
+        assertTrue(
+            com.example.data.engine.ActivityRecognitionEngine.detectActivities(
+                timedSteps = walkSteps,
+                hrSamples = restingHr,
+                restingHeartRate = 56,
+                maxHeartRate = 188,
+                userWeightKg = 72.0,
+                biologicalSex = BiologicalSex.MALE
+            ).isEmpty()
+        )
+
+        // Existing workout overlapping window must suppress duplicate AAR detection
+        assertTrue(
+            com.example.data.engine.ActivityRecognitionEngine.detectActivities(
+                timedSteps = walkSteps,
+                hrSamples = walkHr,
+                restingHeartRate = 56,
+                maxHeartRate = 188,
+                userWeightKg = 72.0,
+                biologicalSex = BiologicalSex.MALE,
+                existingWorkouts = listOf(candidate.toWorkoutSession())
+            ).isEmpty()
+        )
+    }
+
+    @Test
+    fun `workout deduplication prefers verve and aar records over overlapping hc imports`() {
+        val t0 = java.time.Instant.parse("2026-04-12T07:30:00Z")
+        val zones = com.example.data.model.HeartRateZoneDistribution(0, 5, 10, 8, 2, 0)
+        val verveSession = com.example.data.model.WorkoutSession(
+            id = "verve_${t0.toEpochMilli()}",
+            title = "Morning Run",
+            exerciseType = "Running",
+            startTime = t0,
+            endTime = t0.plusSeconds(1500),
+            durationMinutes = 25,
+            avgHeartRate = 152,
+            maxHeartRate = 171,
+            caloriesBurned = 310,
+            distanceKm = 4.2,
+            strainScore = 10.4,
+            trimp = 55.0,
+            zoneDistribution = zones
+        )
+        val hcMirror = verveSession.copy(
+            id = "hc_${t0.plusSeconds(30).toEpochMilli()}",
+            startTime = t0.plusSeconds(30),
+            endTime = t0.plusSeconds(1520)
+        )
+        val distinctWalk = verveSession.copy(
+            id = "aar_${t0.plusSeconds(7200).toEpochMilli()}",
+            title = "Midday Walk",
+            exerciseType = "Walking",
+            startTime = t0.plusSeconds(7200),
+            endTime = t0.plusSeconds(8100),
+            durationMinutes = 15
+        )
+
+        val result = com.example.data.engine.ActivityRecognitionEngine.deduplicateWorkouts(
+            listOf(hcMirror, verveSession, distinctWalk)
+        )
+        assertEquals(2, result.kept.size)
+        assertTrue(result.kept.any { it.id == verveSession.id })
+        assertTrue(result.kept.any { it.id == distinctWalk.id })
+        assertEquals(listOf(hcMirror.id), result.duplicateIdsToDelete)
+    }
+
+    @Test
+    fun `sync status formatter formats syncing, empty, and relative elapsed durations cleanly`() {
+        val now = 1_000_000_000L
+        assertEquals("Syncing…", com.example.data.model.SyncStatusFormatter.formatRelativeSyncTime(now, now, isSyncing = true))
+        assertEquals("Tap to sync", com.example.data.model.SyncStatusFormatter.formatRelativeSyncTime(null, now))
+        assertEquals("Synced just now", com.example.data.model.SyncStatusFormatter.formatRelativeSyncTime(now - 20_000L, now))
+        assertEquals("Synced 2m ago", com.example.data.model.SyncStatusFormatter.formatRelativeSyncTime(now - 125_000L, now))
+        assertEquals("Synced 3h ago", com.example.data.model.SyncStatusFormatter.formatRelativeSyncTime(now - 3 * 3600_000L, now))
+    }
 }

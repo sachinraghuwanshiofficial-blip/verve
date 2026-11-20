@@ -63,6 +63,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.health.connect.client.PermissionController
+import com.example.data.model.SyncStatusFormatter
 import com.example.ui.VerveViewModel
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
@@ -86,6 +87,8 @@ fun SettingsScreen(
     val userProfile by viewModel.userProfile.collectAsState()
     val todaySummary by viewModel.todaySummary.collectAsState()
     val syncSummary by viewModel.syncSummary.collectAsState()
+    val lastSyncMillis by viewModel.lastSyncTimestampMillis.collectAsState()
+    val isSyncing by viewModel.isSyncing.collectAsState()
 
     var showDeleteConfirmDialog by remember { mutableStateOf(false) }
     var showManualEntryDialog by remember { mutableStateOf(false) }
@@ -101,7 +104,7 @@ fun SettingsScreen(
     val handlePermissionRequest = {
         try {
             if (viewModel.repository.healthConnectManager.isHealthConnectAvailable()) {
-                permissionLauncher.launch(viewModel.repository.healthConnectManager.permissions)
+                permissionLauncher.launch(viewModel.repository.healthConnectManager.getPermissionsToRequest())
             } else {
                 showUnavailableDialog = true
             }
@@ -283,6 +286,10 @@ fun SettingsScreen(
 
                     if (syncSummary != null && syncSummary?.message?.isNotBlank() == true) {
                         Spacer(modifier = Modifier.height(10.dp))
+                        val bgStatus = SyncStatusFormatter.formatRelativeSyncTime(
+                            lastSyncMillis = lastSyncMillis,
+                            isSyncing = isSyncing
+                        )
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -291,8 +298,8 @@ fun SettingsScreen(
                                 .padding(10.dp)
                         ) {
                             Text(
-                                text = "Status: ${syncSummary?.message}",
-                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                text = "Background Sync: Every 30 min • $bgStatus\nStatus: ${syncSummary?.message}",
+                                style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp, lineHeight = 16.sp),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                         }

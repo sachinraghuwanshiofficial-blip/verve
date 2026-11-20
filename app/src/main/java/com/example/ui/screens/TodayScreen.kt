@@ -36,6 +36,7 @@ import androidx.compose.material.icons.automirrored.filled.DirectionsRun
 import androidx.compose.material.icons.automirrored.filled.DirectionsWalk
 import androidx.compose.material.icons.filled.AddCircleOutline
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.HealthAndSafety
 import androidx.compose.material.icons.filled.PlayArrow
@@ -61,8 +62,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -84,6 +87,7 @@ import com.example.data.model.DashboardTileId
 import com.example.data.model.DashboardViewDensity
 import com.example.data.model.MetricType
 import com.example.data.model.RecoveryState
+import com.example.data.model.SyncStatusFormatter
 import com.example.ui.VerveViewModel
 import com.example.ui.components.ConcentricRingsIndicator
 import com.example.ui.components.EditFocusModalSheet
@@ -101,6 +105,7 @@ import com.example.ui.theme.BevelCanvas
 import com.example.ui.theme.BevelCard
 import com.example.ui.theme.BevelRecoveryEmerald
 import com.example.ui.theme.BevelSleepCyan
+import com.example.ui.theme.BevelStrainAmber
 import com.example.ui.theme.DarkBorder
 import com.example.ui.theme.DarkSurfaceCard
 import com.example.ui.theme.DarkSurfaceElevated
@@ -110,6 +115,7 @@ import com.example.ui.theme.StrainOrange
 import com.example.ui.theme.StrainRed
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.YellowModerate
+import kotlinx.coroutines.delay
 import java.time.format.DateTimeFormatter
 
 @Composable
@@ -129,6 +135,17 @@ fun TodayScreen(
     val analytics by viewModel.analyticsSnapshot.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     val dashboardConfig by viewModel.dashboardConfig.collectAsState()
+    val lastSyncMillis by viewModel.lastSyncTimestampMillis.collectAsState()
+    val pendingDetectedActivity by viewModel.pendingDetectedActivity.collectAsState()
+
+    var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(lastSyncMillis, isSyncing) {
+        nowMillis = System.currentTimeMillis()
+        while (true) {
+            delay(30_000L)
+            nowMillis = System.currentTimeMillis()
+        }
+    }
 
     var showUnavailableDialog by remember { mutableStateOf(false) }
     var showManualEntryDialog by remember { mutableStateOf(false) }
@@ -144,7 +161,7 @@ fun TodayScreen(
     val handleConnectClick = {
         try {
             if (viewModel.repository.healthConnectManager.isHealthConnectAvailable()) {
-                permissionLauncher.launch(viewModel.repository.healthConnectManager.permissions)
+                permissionLauncher.launch(viewModel.repository.healthConnectManager.getPermissionsToRequest())
             } else {
                 showUnavailableDialog = true
             }
@@ -181,6 +198,11 @@ fun TodayScreen(
             ) {
                 Column {
                     val dateFormatted = todaySummary?.date?.format(DateTimeFormatter.ofPattern("EEEE, MMM d")) ?: "Today"
+                    val syncStatusLabel = SyncStatusFormatter.formatRelativeSyncTime(
+                        lastSyncMillis = lastSyncMillis,
+                        nowMillis = nowMillis,
+                        isSyncing = isSyncing
+                    )
                     Text(
                         text = dateFormatted.uppercase(),
                         style = MaterialTheme.typography.labelSmall.copy(
@@ -197,6 +219,28 @@ fun TodayScreen(
                         ),
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(top = 2.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSyncing) BevelSleepCyan
+                                    else if (lastSyncMillis != null) BevelRecoveryEmerald
+                                    else YellowModerate
+                                )
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = syncStatusLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = if (isSyncing) BevelSleepCyan else TextSecondary,
+                            modifier = Modifier.testTag("header_sync_status_text")
+                        )
+                    }
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -248,6 +292,11 @@ fun TodayScreen(
         item {
             val isLive = todaySummary?.isLiveHealthConnect == true
             val isConnected = isLive || hasPermissions
+            val relativeLabel = SyncStatusFormatter.formatRelativeSyncTime(
+                lastSyncMillis = lastSyncMillis,
+                nowMillis = nowMillis,
+                isSyncing = isSyncing
+            )
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -280,7 +329,13 @@ fun TodayScreen(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (isLive) "Live Wearable Data" else if (hasPermissions) "Google Health Connected" else "Sample Mode • Tap to Sync",
+                        text = if (isLive) {
+                            "Live Wearable • $relativeLabel"
+                        } else if (hasPermissions) {
+                            "Health Connect • $relativeLabel"
+                        } else {
+                            "Sample Mode • Tap to Sync"
+                        },
                         style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
                         color = if (isConnected) RecoveryGreen else YellowModerate
                     )
@@ -400,6 +455,120 @@ fun TodayScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+
+        // 1d. Auto-Detected Activity Review Banner (AAR cadence > 110 spm & elevated HR)
+        val detectedCandidate = pendingDetectedActivity
+        if (detectedCandidate != null) {
+            item {
+                Card(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                        .clickable {
+                            viewModel.openDetectedActivityReview(detectedCandidate.id) { id ->
+                                onNavigate(Screen.PostWorkoutSummary(id))
+                            }
+                        }
+                        .testTag("pending_aar_banner"),
+                    shape = RoundedCornerShape(18.dp),
+                    colors = CardDefaults.cardColors(containerColor = BevelCard),
+                    border = BorderStroke(1.dp, BevelStrainAmber.copy(alpha = 0.65f))
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(36.dp)
+                                        .clip(CircleShape)
+                                        .background(BevelStrainAmber.copy(alpha = 0.18f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (detectedCandidate.exerciseType.equals("Running", ignoreCase = true)) {
+                                            Icons.AutoMirrored.Filled.DirectionsRun
+                                        } else {
+                                            Icons.AutoMirrored.Filled.DirectionsWalk
+                                        },
+                                        contentDescription = "Auto-detected activity",
+                                        tint = BevelStrainAmber,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "Activity Detected • ${detectedCandidate.exerciseType}",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontWeight = FontWeight.ExtraBold,
+                                            letterSpacing = 0.6.sp
+                                        ),
+                                        color = BevelStrainAmber
+                                    )
+                                    Text(
+                                        text = detectedCandidate.notificationMessage,
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Bold),
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { viewModel.discardAutoDetectedWorkout {} },
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("pending_aar_dismiss_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Dismiss detected activity",
+                                    tint = TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "${detectedCandidate.avgCadenceSpm.toInt()} spm • ${detectedCandidate.avgHeartRate} bpm • ${String.format(java.util.Locale.US, "%.2f", detectedCandidate.distanceKm)} km",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = TextSecondary
+                            )
+                            Button(
+                                onClick = {
+                                    viewModel.openDetectedActivityReview(detectedCandidate.id) { id ->
+                                        onNavigate(Screen.PostWorkoutSummary(id))
+                                    }
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = BevelStrainAmber),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("pending_aar_review_button")
+                            ) {
+                                Text(
+                                    text = "Review & Save",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.ExtraBold),
+                                    color = Color.Black
+                                )
+                            }
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(6.dp))
             }
         }
 

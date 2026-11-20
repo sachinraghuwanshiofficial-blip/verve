@@ -58,7 +58,11 @@ data class PostWorkoutSummaryData(
     val syncedToHealthConnect: Boolean,
     val hrZoneBounds: List<HrZoneBound>,
     val fastestSplitIndex: Int?,
-    val comparison: WorkoutHistoricalComparison
+    val comparison: WorkoutHistoricalComparison,
+    val isAutoDetectedReview: Boolean = false,
+    val detectedCadenceSpm: Double? = null,
+    val detectedSteps: Long? = null,
+    val detectedCandidateId: String? = null
 )
 
 object WorkoutSplitsSerializer {

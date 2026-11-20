@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.ActiveCaloriesBurnedRecord
 import androidx.health.connect.client.records.BodyFatRecord
@@ -64,7 +65,32 @@ class HealthConnectManager(private val context: Context) {
         HealthPermission.getWritePermission(ActiveCaloriesBurnedRecord::class)
     )
 
+    val backgroundReadPermission: String = HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
+
     val permissions = readPermissions + writePermissions
+
+    fun isBackgroundReadSupported(): Boolean {
+        val client = getClient() ?: return false
+        return try {
+            client.features.getFeatureStatus(HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND) ==
+                HealthConnectFeatures.FEATURE_STATUS_AVAILABLE
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
+    suspend fun isBackgroundReadGranted(): Boolean {
+        val granted = getGrantedPermissions()
+        return granted.any { it.endsWith("READ_HEALTH_DATA_IN_BACKGROUND") }
+    }
+
+    fun getPermissionsToRequest(): Set<String> {
+        return if (isBackgroundReadSupported()) {
+            permissions + backgroundReadPermission
+        } else {
+            permissions
+        }
+    }
 
     fun getSdkStatus(): Int {
         return try {
@@ -426,15 +452,50 @@ class HealthConnectManager(private val context: Context) {
         val client = getClient() ?: return emptyList()
         if (startTime.isAfter(endTime)) return emptyList()
         return try {
-            val response = client.readRecords(
-                ReadRecordsRequest(
-                    recordType = ExerciseSessionRecord::class,
-                    timeRangeFilter = TimeRangeFilter.between(startTime, endTime)
+            val all = mutableListOf<ExerciseSessionRecord>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                val response = client.readRecords(
+                    ReadRecordsRequest(
+                        recordType = ExerciseSessionRecord::class,
+                        timeRangeFilter = TimeRangeFilter.between(startTime, endTime),
+                        pageToken = pageToken
+                    )
                 )
-            )
-            response.records
+                all.addAll(response.records)
+                pageToken = response.pageToken
+                pages++
+            } while (!pageToken.isNullOrEmpty() && pages < 8)
+            all
         } catch (e: Throwable) {
             emptyList()
+        }
+    }
+
+    data class ExternalWorkoutRecord(
+        val hcId: String,
+        val clientRecordId: String?,
+        val sourcePackage: String,
+        val title: String?,
+        val notes: String?,
+        val exerciseType: Int,
+        val startTime: Instant,
+        val endTime: Instant
+    )
+
+    suspend fun readWorkoutRecordsWithMetadata(startTime: Instant, endTime: Instant): List<ExternalWorkoutRecord> {
+        return readWorkouts(startTime, endTime).map { rec ->
+            ExternalWorkoutRecord(
+                hcId = rec.metadata.id,
+                clientRecordId = rec.metadata.clientRecordId,
+                sourcePackage = rec.metadata.dataOrigin.packageName,
+                title = rec.title,
+                notes = rec.notes,
+                exerciseType = rec.exerciseType,
+                startTime = rec.startTime,
+                endTime = rec.endTime
+            )
         }
     }
 

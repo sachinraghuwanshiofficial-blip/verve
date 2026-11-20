@@ -30,6 +30,12 @@ interface WorkoutDao {
     @Query("DELETE FROM workout_sessions WHERE id LIKE 'workout_%'")
     suspend fun deleteSampleWorkouts()
 
+    @Query("DELETE FROM workout_sessions WHERE id IN (:ids)")
+    suspend fun deleteWorkoutsByIds(ids: List<String>)
+
+    @Query("DELETE FROM workout_sessions WHERE id = :id")
+    suspend fun deleteWorkoutById(id: String)
+
     @Query("DELETE FROM workout_sessions")
     suspend fun deleteAll()
 }
